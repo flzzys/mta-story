@@ -261,6 +261,13 @@ button{justify-self:center;cursor:pointer;background:#f8d17c;color:#181921;font-
 button:hover{background:#ffe7b4}
 #enableBgm{position:fixed;z-index:35;top:max(8px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation}
 #enableBgm::before{content:"♫";margin-right:.5em}
+#pickStory{position:fixed;z-index:45;top:max(8px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation}
+#storyPicker{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:5vw;background:#000c}
+#storyPickerPanel{min-width:min(92vw,28rem);max-width:40rem;max-height:min(80vh,80dvh);overflow:auto;padding:1.25rem 1.5rem;background:#12151df0;border:1px solid #f8d17c55;border-radius:8px}
+#storyPickerTitle{margin:0 0 1rem;font-size:clamp(18px,2.5vw,28px);font-weight:600;letter-spacing:.06em}
+#storyPickerList{display:grid;gap:.65rem}
+#storyPickerList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.75em 1em;font-size:clamp(15px,1.6vw,20px)}
+#storyPickerList button:hover{background:#283042;border-color:#f8d17c88}
 </style></head><body>
 
       <audio id="stageBgm" class="hidden-audio" preload="auto"></audio>
@@ -282,6 +289,8 @@ button:hover{background:#ffe7b4}
         </div>
       </div>
 
+<button type="button" id="pickStory" hidden></button>
+<div id="storyPicker" hidden><div id="storyPickerPanel"><h2 id="storyPickerTitle"></h2><div id="storyPickerList"></div></div></div>
 <button id="enableBgm" hidden></button>
 <div id="cover" hidden><h1 id="title"></h1><button id="begin"></button></div>
 <script src="story.js"></script><script src="player.js"></script></body></html>

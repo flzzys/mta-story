@@ -456,7 +456,14 @@ window.StoryAnimCurve = { evaluate }; })();
 function frameKey(act, replay, build) {
     return JSON.stringify([...build(act, replay.at(-1), replay)]);
   }
-function startSite({ doc, catalog, media, lang, portraitTops }) {
+function startSite(manifest) {
+    const { media, lang } = manifest;
+    const storyList = manifest.stories?.length ? manifest.stories : [{
+      guid: "", title: manifest.doc?.title || "Story", doc: manifest.doc,
+      catalog: manifest.catalog, portraitTops: manifest.portraitTops || {},
+    }];
+    let doc = storyList[0].doc, catalog = storyList[0].catalog,
+      portraitTops = storyList[0].portraitTops || {};
     
   const REF_W = 1920;
   const REF_H = 1080;
@@ -3844,6 +3851,14 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     stage.addEventListener("click", e => { if (!e.defaultPrevented) onStageClick(); });
   }
 
+
+    graphDoc = undefined;
+    graphCache = undefined;
+  
+
+      graphDoc = undefined;
+      graphCache = undefined;
+  
     const editGeneration = 0;
     let playbackLiveTimer, choiceAdvanceTimer;
     const dialogVisualCatalog = () => catalog.dialogVisualSettings;
@@ -3903,8 +3918,70 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
         begin.focus();
       }
     }
-    document.title = $("#title").textContent = doc.title;
+    let activeStoryGuid = storyList[0].guid;
+    function refreshStoryChrome() {
+      document.title = $("#title").textContent = doc.title || "Story";
+    }
+    refreshStoryChrome();
     begin.onclick = () => startPlayback();
+    const pickStory = $("#pickStory"), storyPicker = $("#storyPicker"), storyPickerList = $("#storyPickerList");
+    const pickStoryHint = {
+      English: "Stories (Esc)", Japanese: "ストーリー (Esc)",
+      Russian: "Сюжеты (Esc)", Chinese_Traditional: "選擇劇情 (Esc)",
+    }[lang] || "选择剧情 (Esc)";
+    const pickerTitle = {
+      English: "Choose story", Japanese: "ストーリー選択",
+      Russian: "Выбор сюжета", Chinese_Traditional: "選擇劇情",
+    }[lang] || "选择剧情";
+    if (pickStory) {
+      pickStory.textContent = pickStoryHint;
+      pickStory.hidden = storyList.length <= 1;
+      pickStory.onclick = e => { e.stopPropagation(); toggleStoryPicker(); };
+    }
+    if (storyPicker) {
+      $("#storyPickerTitle").textContent = pickerTitle;
+      storyPicker.addEventListener("click", e => { if (e.target === storyPicker) closeStoryPicker(); });
+    }
+    function renderStoryPickerList() {
+      if (!storyPickerList) return;
+      storyPickerList.replaceChildren();
+      for (const entry of storyList) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = entry.title || entry.doc?.title || "Story";
+        btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
+        storyPickerList.appendChild(btn);
+      }
+    }
+    function closeStoryPicker() {
+      if (storyPicker) storyPicker.hidden = true;
+    }
+    function openStoryPicker() {
+      if (storyList.length <= 1 || !storyPicker) return;
+      renderStoryPickerList();
+      storyPicker.hidden = false;
+    }
+    function toggleStoryPicker() {
+      if (!storyPicker || storyList.length <= 1) return;
+      if (storyPicker.hidden) openStoryPicker();
+      else closeStoryPicker();
+    }
+    function activateStory(entry) {
+      if (!entry) return;
+      const same = entry.guid === activeStoryGuid;
+      closeStoryPicker();
+      if (same) {
+        if (!playback) startPlayback();
+        return;
+      }
+      if (playback) stopPlayback(false);
+      activeStoryGuid = entry.guid;
+      doc = entry.doc;
+      catalog = entry.catalog;
+      portraitTops = entry.portraitTops || {};
+      refreshStoryChrome();
+      startPlayback();
+    }
     // 只有浏览器明确拒绝自动播放时，首次点按才专用于开声音。全屏手势照常传递。
     const audio = stageBgm();
     const enableBgm = $("#enableBgm") || document.body.appendChild(document.createElement("button"));
@@ -3962,8 +4039,20 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     }
     if (phone) document.addEventListener("click", enterPhoneFullscreen, true);
     document.addEventListener("keydown", e => {
-      if (!playback || e.repeat || e.defaultPrevented) return;
-      if (e.key === "Escape") stopPlayback(false);
+      if (e.repeat || e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        if (storyList.length > 1) {
+          e.preventDefault();
+          toggleStoryPicker();
+          return;
+        }
+        if (playback) {
+          e.preventDefault();
+          stopPlayback(false);
+        }
+        return;
+      }
+      if (!playback) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         onPlaybackPointer();
