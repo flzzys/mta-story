@@ -845,7 +845,6 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
   let playbackCtrlSkipModifierBound = false;
   const dialogTyping = {
     timer: null,
-    soundTimer: null,
     isTyping: false,
     fullText: "",
     speakerGuid: "",
@@ -2640,54 +2639,130 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     return Math.floor(Math.random() * count);
   }
 
-  async function playUiSoundOnce(soundGuid) {
-    if (!soundGuid) return;
-    const clip = pickRandomClipIndex(soundGuid);
-    const objectUrl = await ensureBgmObjectUrl(soundGuid, clip);
-    if (!objectUrl) return;
-    const meta = soundMeta(soundGuid);
-    const el = new Audio(objectUrl);
-    el.volume = meta?.soundVolume ?? 1;
-    el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
-    try {
-      await el.play();
-    } catch {
-      /* autoplay / 用户未交互 */
+  // 短音效只解码一次。未就绪的打字声直接跳过，避免切句后补播。
+  const shortClips = new Map();
+  let soundContext;
+
+  function unlockShortSounds() {
+    if (soundContext?.state === "suspended") soundContext.resume().catch(() => {});
+  }
+
+  function prepareShortClip(guid, clip) {
+    const key = guid + ":" + clip;
+    if (shortClips.has(key)) return shortClips.get(key);
+    const entry = {};
+    shortClips.set(key, entry);
+    if (soundContext === undefined) {
+      soundContext = null;
+      // 本地 file:// 不能 fetch 音频，改用预先加载的播放池。
+      if (location.protocol !== "file:" && window.AudioContext) {
+        try {
+          soundContext = new AudioContext({ latencyHint: "interactive" });
+          document.addEventListener("click", unlockShortSounds, true);
+          document.addEventListener("keydown", unlockShortSounds, true);
+        } catch { /* 使用媒体元素 */ }
+      }
+    }
+    entry.ready = (async () => {
+      const url = await ensureBgmObjectUrl(guid, clip);
+      if (!url) { shortClips.delete(key); return; }
+      if (soundContext) {
+        try {
+          const response = await fetch(url);
+          if (!response.ok) throw Error(String(response.status));
+          entry.buffer = await soundContext.decodeAudioData(await response.arrayBuffer());
+          return;
+        } catch { /* 部分浏览器只能通过媒体元素解码 */ }
+      }
+      entry.pool = [new Audio(url), new Audio(url)];
+      for (const audio of entry.pool) audio.preload = "auto";
+    })().catch(() => shortClips.delete(key));
+    return entry;
+  }
+
+  function warmShortSound(guid) {
+    if (!guid) return;
+    const count = Math.max(1, soundMeta(guid)?.soundClipCount || 1);
+    for (let i = 0; i < count; i++) prepareShortClip(guid, i);
+  }
+
+  async function playUiSoundOnce(guid, typing = false) {
+    if (!guid) return;
+    const entry = prepareShortClip(guid, pickRandomClipIndex(guid));
+    if (!typing) await entry.ready;
+    const meta = soundMeta(guid);
+    const volume = meta?.soundVolume ?? 1;
+    const pitch = meta?.soundPitch > 0 ? meta.soundPitch : 1;
+    if (entry.buffer) {
+      if (soundContext.state !== "running") return;
+      const source = soundContext.createBufferSource();
+      const gain = soundContext.createGain();
+      source.buffer = entry.buffer;
+      source.playbackRate.value = pitch;
+      gain.gain.value = volume;
+      source.connect(gain).connect(soundContext.destination);
+      source.start();
+    } else if (entry.pool) {
+      const el = entry.pool.find(audio => audio.paused && (!typing || audio.readyState >= 2));
+      if (!el) return;
+      el.volume = volume;
+      el.playbackRate = pitch;
+      el.currentTime = 0;
+      el.play().catch(() => {});
     }
   }
 
-  function stopDialogTypingSound() {
-    if (!dialogTyping.soundTimer) return;
-    clearInterval(dialogTyping.soundTimer);
-    dialogTyping.soundTimer = null;
+  // 预读即将经过的分支。限制窗口和图片并发，当前句始终可直接请求。
+  let pendingImages = new Map();
+  let decodingImages = 0;
+  function pumpPlaybackImages() {
+    while (playback && pendingImages.size && decodingImages < 2) {
+      const [key, args] = pendingImages.entries().next().value;
+      pendingImages.delete(key);
+      if (mediaCache.has(key)) continue;
+      decodingImages++;
+      loadMediaImage(...args).catch(() => {}).finally(() => {
+        decodingImages--;
+        pumpPlaybackImages();
+      });
+    }
   }
 
-  function startDialogTypingSound(speakerGuid, charDurationSec, textLength) {
-    stopDialogTypingSound();
-    const ch = characterMeta(speakerGuid);
-    const soundGuid = ch?.dialogSoundGuid;
-    if (!soundGuid || !textLength) return;
-
-    const intervalSec = ch.dialogSoundInterval > 0 ? ch.dialogSoundInterval : 0.15;
-    const totalMs = textLength * charDurationSec * 1000;
-    const start = performance.now();
-    let lastPlayMs = -intervalSec * 1000;
-
-    dialogTyping.soundTimer = setInterval(() => {
-      if (!dialogTyping.isTyping) {
-        stopDialogTypingSound();
-        return;
+  function warmPlaybackWindow(a, s) {
+    const queue = [{ a, s }], seen = new Set();
+    const images = new Map();
+    function enqueue(guid, fileId, version) {
+      if (!guid) return;
+      const key = mediaKey(guid, fileId, version);
+      if (!mediaCache.has(key)) images.set(key, [guid, fileId, version]);
+    }
+    const graph = storyGraph();
+    let nextBgm = "";
+    for (let i = 0; i < queue.length && seen.size < 12; i++) {
+      const node = queue[i], act = doc.acts[node.a], step = act.steps[node.s];
+      if (!step || seen.has(step)) continue;
+      seen.add(step);
+      if (node.s === 0 || node.a !== a) enqueue(act.backgroundGuid, act.backgroundFileId);
+      enqueue(step.backgroundGuid, step.backgroundFileId);
+      for (const group of [step.portraits, ...Object.values(step.frames || {})])
+        for (const p of group || []) enqueue(p.spriteGuid, p.spriteFileId);
+      if (step.emotionBubble) {
+        const item = emotionBubbleItem(step);
+        enqueue(item?.textureGuid, 0, emotionBubbleTextureRevision(item));
       }
-      const elapsed = performance.now() - start;
-      if (elapsed >= totalMs) {
-        stopDialogTypingSound();
-        return;
+      for (const op of step.portraitAccessories || [])
+        if (!op.remove) enqueue(portraitAccessoryItem(op)?.textureGuid, 0);
+      warmShortSound(characterMeta(step.speakerGuid)?.dialogSoundGuid);
+      if (step.choices?.length || act.looseChoices?.length) {
+        warmShortSound(choiceUiSoundGuid("select"));
+        warmShortSound(choiceUiSoundGuid("confirm"));
       }
-      if (elapsed - lastPlayMs >= intervalSec * 1000) {
-        lastPlayMs = elapsed;
-        playUiSoundOnce(soundGuid);
-      }
-    }, 16);
+      if (!nextBgm && step.bgmGuid && step.bgmGuid !== playback.currentBgmGuid) nextBgm = step.bgmGuid;
+      for (const next of graph.successors(node.a, node.s)) queue.push(next);
+    }
+    pendingImages = images;
+    pumpPlaybackImages();
+    if (nextBgm) warmPlaybackBgm(nextBgm);
   }
 
   function syncPlaybackTypingFlag() {
@@ -2708,6 +2783,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     const el = stageBgm();
     if (!el) return;
     el.pause();
+    delete el.dataset.track;
     el.removeAttribute("src");
     el.load();
   }
@@ -2748,6 +2824,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
 
   async function tryPlayStepBgm(bgmGuid) {
     if (!playback || !bgmGuid || playback.currentBgmGuid === bgmGuid) return;
+    const session = playback;
     playback.currentBgmGuid = bgmGuid;
     const meta = soundMeta(bgmGuid);
     const el = stageBgm();
@@ -2758,12 +2835,10 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     const clip = pickBgmClipIndex(bgmGuid);
     const objectUrl = await ensureBgmObjectUrl(bgmGuid, clip);
-    if (!playback || playback.currentBgmGuid !== bgmGuid) return;
-    if (!objectUrl) {
-      el.src = bgmUrl(bgmGuid);
-    } else {
-      el.src = objectUrl;
-    }
+    if (playback !== session || playback.currentBgmGuid !== bgmGuid) return;
+    const url = objectUrl || bgmUrl(bgmGuid);
+    el.dataset.track = bgmGuid;
+    if (el.getAttribute("src") !== url) el.src = url;
     try {
       await el.play();
     } catch (e) {
@@ -2847,7 +2922,6 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
       clearInterval(playback.typingTimer);
       playback.typingTimer = null;
     }
-    stopDialogTypingSound();
     dialogTyping.isTyping = false;
     syncPlaybackTypingFlag();
     if (playback) notifyTypingSettled();
@@ -2884,11 +2958,18 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     dialogTyping.isTyping = true;
     syncPlaybackTypingFlag();
     textEl.textContent = "";
-    if (playback) startDialogTypingSound(dialogTyping.speakerGuid, duration, initial.length);
+    const speaker = playback && characterMeta(dialogTyping.speakerGuid);
+    const interval = speaker?.dialogSoundInterval > 0 ? speaker.dialogSoundInterval : 0.15;
+    let nextSound = 0;
     const tick = () => {
       const line = dialogTyping.fullText || playback?.fullText || "";
       i += 1;
       textEl.textContent = line.slice(0, i);
+      // 在文字真正出现的同一帧发声，卡顿和跳过时不积压音效。
+      if (speaker?.dialogSoundGuid && performance.now() >= nextSound) {
+        nextSound = performance.now() + interval * 1000;
+        void playUiSoundOnce(speaker.dialogSoundGuid, true);
+      }
       if (i >= line.length) {
         stopTyping();
         tryShowAdvancePromptAfterText();
@@ -3041,7 +3122,9 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     $("#stageChoices").classList.remove("playable");
     updateChoices([], null, -1, { instant: true });
 
-    await applyPlaybackStepBgm(step);
+    // 配乐下载、缓冲或等待手势均不能阻塞对白。
+    void applyPlaybackStepBgm(step).catch(e => console.warn("配乐加载失败", e));
+    warmPlaybackWindow(a, s);
     if (serial !== playbackStepSerial) return;
     const previewVisitForStage = visitWithLooseBranchPortraits(playback.visit, a, playback.stepIndex);
     const preview = await fetchActPreview(act, playback.stepIndex, -1, previewVisitForStage);
@@ -3488,6 +3571,8 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
 
     $("#stage")?.focus();
     startPlaybackCtrlSkipLoop();
+    warmPlaybackWindow(startAct, startStep);
+    unlockShortSounds();
     await enterPlaybackAct(startAct, startStep);
   }
 
@@ -3517,6 +3602,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     clearTimeout(playbackLiveTimer);
     playbackLiveTimer = null;
     stopPlaybackCtrlSkipLoop();
+    pendingImages.clear();
     playbackCtrlModifier = false;
     clearTimeout(choiceAdvanceTimer);
     choiceAdvanceTimer = null;
@@ -3748,8 +3834,31 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     const playbackStartPosition = () => ({ actIndex: 0, stepIndex: 0 });
     const syncEditorToPlaybackStep = () => {};
     const mediaUrlStable = (guid, fileId) => media[mediaKey(guid, fileId)];
-    const ensureBgmObjectUrl = (guid, clip) => media[guid + ":" + clip];
-    const bgmUrl = guid => ensureBgmObjectUrl(guid, 0);
+    const bgmUrl = guid => media[guid + ":" + pickBgmClipIndex(guid)];
+    const warmTracks = new Map();
+    const ensureBgmObjectUrl = (guid, clip) => {
+      const url = media[guid + ":" + clip];
+      return warmTracks.get(url) || url;
+    };
+    function warmPlaybackBgm(guid) {
+      const url = bgmUrl(guid);
+      if (!url || warmTracks.has(url)) return;
+      if (!playback.currentBgmGuid && !stageBgm().src) {
+        // 首曲直接用舞台元素流式缓冲，不等整首下载完。
+        stageBgm().src = url;
+        return;
+      }
+      if (location.protocol === "file:" || stageBgm().getAttribute("src") === url) return;
+      // 之后的曲目后台下载，切换时复用同一个请求。
+      const task = fetch(url, { priority: "low" }).then(async response => {
+        if (!response.ok) throw Error(String(response.status));
+        return URL.createObjectURL(await response.blob());
+      }).catch(() => {
+        warmTracks.delete(url);
+        return url;
+      });
+      warmTracks.set(url, task);
+    }
     function fetchActPreview(act, s, highlight, visit) {
       const step = act.steps[s];
       visit ||= previewVisit(doc.acts.indexOf(act), s);
@@ -3783,7 +3892,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     // 无交互时浏览器可能拒绝有声播放，下一次手势只恢复当前曲目。
     function resumeBgm() {
       const audio = stageBgm();
-      if (playback && audio.src && audio.paused && !audio.ended)
+      if (playback?.currentBgmGuid && audio.dataset.track === playback.currentBgmGuid && audio.paused && !audio.ended)
         audio.play().catch(() => {});
     }
     document.addEventListener("click", resumeBgm, true);
