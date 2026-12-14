@@ -2649,12 +2649,86 @@ function startSite(manifest) {
   // 短音效只解码一次。未就绪的打字声直接跳过，避免切句后补播。
   const shortClips = new Map();
   let soundContext;
+  let bgmMediaGain;
   /** 导出静态页菜单滑条；编辑器内恒为 1 */
   let siteBgmVolumeScale = 1;
   let siteSfxVolumeScale = 1;
 
+  function ensureSoundContext() {
+    if (soundContext !== undefined) return soundContext;
+    soundContext = null;
+    // 本地 file:// 不能 fetch 音频，改用预先加载的播放池。
+    if (location.protocol !== "file:" && window.AudioContext) {
+      try {
+        soundContext = new AudioContext({ latencyHint: "interactive" });
+        document.addEventListener("click", unlockShortSounds, true);
+        document.addEventListener("touchstart", unlockShortSounds, true);
+        document.addEventListener("keydown", unlockShortSounds, true);
+      } catch { /* 使用媒体元素 */ }
+    }
+    return soundContext;
+  }
+
   function unlockShortSounds() {
     if (soundContext?.state === "suspended") soundContext.resume().catch(() => {});
+  }
+
+  /** 移动浏览器常忽略 media 元素的 volume，改由 Web Audio 增益控制。 */
+  function ensureBgmOutputGraph() {
+    const el = stageBgm();
+    const ctx = ensureSoundContext();
+    if (!el || !ctx || bgmMediaGain) return;
+    try {
+      const src = ctx.createMediaElementSource(el);
+      bgmMediaGain = ctx.createGain();
+      src.connect(bgmMediaGain).connect(ctx.destination);
+      el.volume = 1;
+    } catch { bgmMediaGain = null; }
+  }
+
+  function bgmOutputVolumeValue(meta) {
+    return (meta?.soundVolume ?? 1) * siteBgmVolumeScale;
+  }
+
+  function applyBgmOutputVolume(meta) {
+    const el = stageBgm();
+    if (!el) return;
+    const volume = bgmOutputVolumeValue(meta);
+    ensureBgmOutputGraph();
+    if (bgmMediaGain) {
+      bgmMediaGain.gain.value = volume;
+      el.volume = 1;
+    } else el.volume = volume;
+  }
+
+  function currentBgmOutputVolume() {
+    if (bgmMediaGain) return bgmMediaGain.gain.value;
+    return stageBgm()?.volume ?? 1;
+  }
+
+  function setBgmOutputVolumeScalar(volume) {
+    const el = stageBgm();
+    if (!el) return;
+    if (bgmMediaGain) {
+      bgmMediaGain.gain.value = volume;
+      el.volume = 1;
+    } else el.volume = volume;
+  }
+
+  function applyShortElementVolume(el, volume) {
+    const ctx = ensureSoundContext();
+    if (ctx && !el._outputGain) {
+      try {
+        const src = ctx.createMediaElementSource(el);
+        el._outputGain = ctx.createGain();
+        src.connect(el._outputGain).connect(ctx.destination);
+        el.volume = 1;
+      } catch { /* 已接入或不可用 */ }
+    }
+    if (el._outputGain) {
+      el._outputGain.gain.value = volume;
+      el.volume = 1;
+    } else el.volume = volume;
   }
 
   function prepareShortClip(guid, clip) {
@@ -2662,17 +2736,7 @@ function startSite(manifest) {
     if (shortClips.has(key)) return shortClips.get(key);
     const entry = {};
     shortClips.set(key, entry);
-    if (soundContext === undefined) {
-      soundContext = null;
-      // 本地 file:// 不能 fetch 音频，改用预先加载的播放池。
-      if (location.protocol !== "file:" && window.AudioContext) {
-        try {
-          soundContext = new AudioContext({ latencyHint: "interactive" });
-          document.addEventListener("click", unlockShortSounds, true);
-          document.addEventListener("keydown", unlockShortSounds, true);
-        } catch { /* 使用媒体元素 */ }
-      }
-    }
+    ensureSoundContext();
     entry.ready = (async () => {
       const url = await ensureBgmObjectUrl(guid, clip);
       if (!url) { shortClips.delete(key); return; }
@@ -2704,7 +2768,7 @@ function startSite(manifest) {
     const volume = (meta?.soundVolume ?? 1) * siteSfxVolumeScale;
     const pitch = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     if (entry.buffer) {
-      if (soundContext.state !== "running") return;
+      if (!soundContext || soundContext.state !== "running") return;
       const source = soundContext.createBufferSource();
       const gain = soundContext.createGain();
       source.buffer = entry.buffer;
@@ -2715,7 +2779,7 @@ function startSite(manifest) {
     } else if (entry.pool) {
       const el = entry.pool.find(audio => audio.paused && (!typing || audio.readyState >= 2));
       if (!el) return;
-      el.volume = volume;
+      applyShortElementVolume(el, volume);
       el.playbackRate = pitch;
       el.currentTime = 0;
       el.play().catch(() => {});
@@ -2806,7 +2870,7 @@ function startSite(manifest) {
       stopStoryBgm();
       return Promise.resolve();
     }
-    const fromVol = el.volume;
+    const fromVol = currentBgmOutputVolume();
     const start = performance.now();
     const durMs = durationSec * 1000;
     return new Promise((resolve) => {
@@ -2816,7 +2880,7 @@ function startSite(manifest) {
           return;
         }
         const t = Math.min(1, (now - start) / durMs);
-        el.volume = fromVol * (1 - t);
+        setBgmOutputVolumeScalar(fromVol * (1 - t));
         if (t < 1) {
           requestAnimationFrame(step);
           return;
@@ -2841,7 +2905,7 @@ function startSite(manifest) {
     if (!el) return;
     if (el.src && !el.paused) el.pause();
     el.loop = !!meta?.soundLoop;
-    el.volume = (meta?.soundVolume ?? 1) * siteBgmVolumeScale;
+    applyBgmOutputVolume(meta);
     el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     const clip = pickBgmClipIndex(bgmGuid);
     // 静态站点的首曲已有直链，重播时可在本次点击的调用栈中直接播放。
@@ -3116,7 +3180,11 @@ function startSite(manifest) {
       ) {
         playback.shownLooseGates.add(gateKey);
         const offered = await showPlaybackLooseChoices({ stepIndex: playback.stepIndex, atEnd: false });
-        if (offered || serial !== playbackStepSerial) return;
+        if (serial !== playbackStepSerial) {
+          playback.shownLooseGates.delete(gateKey);
+          return;
+        }
+        if (offered) return;
         playback.shownLooseGates.delete(gateKey);
       }
     }
@@ -3198,10 +3266,17 @@ function startSite(manifest) {
     const act = doc.acts[playback.actIndex];
     const entries = atEnd ? looseChoicesAtActEnd(act) : looseChoicesBeforeStepIndex(act, stepIndex);
     if (!entries.length) return false;
+    const gateStorageKey = atEnd
+      ? looseEndGateStorageKey(playback.actIndex)
+      : looseGateStorageKey(playback.actIndex, stepIndex);
+    function abortLooseGateOffer() {
+      playback.shownLooseGates?.delete(gateStorageKey);
+      playback.looseBeforeStepIndex = -1;
+      playback.looseAtEnd = false;
+      return false;
+    }
     playback.shownLooseGates ||= new Set();
-    playback.shownLooseGates.add(
-      atEnd ? looseEndGateStorageKey(playback.actIndex) : looseGateStorageKey(playback.actIndex, stepIndex)
-    );
+    playback.shownLooseGates.add(gateStorageKey);
     playback.looseBeforeStepIndex = atEnd ? -1 : stepIndex;
     playback.looseAtEnd = !!atEnd;
     if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(null, entries[0])) return true;
@@ -3214,9 +3289,9 @@ function startSite(manifest) {
       await fetchActPreview(act, previewStepIdx, -1, visit),
       previewStepIdx,
     );
-    if (serial !== playbackStepSerial) return false;
+    if (serial !== playbackStepSerial) return abortLooseGateOffer();
     const prevPortraits = await previousPortraits(act, previewStepIdx, -1);
-    if (serial !== playbackStepSerial) return false;
+    if (serial !== playbackStepSerial) return abortLooseGateOffer();
 
     let dialogText = "";
     if (atEnd || stepIndex > 0) dialogText = preview.dialog?.text ?? "";
@@ -3229,11 +3304,11 @@ function startSite(manifest) {
       stepIndex: previewStepIdx,
       prevPortraits,
     });
-    if (serial !== playbackStepSerial) return false;
+    if (serial !== playbackStepSerial) return abortLooseGateOffer();
 
     const { layout, models } = buildLooseChoiceStagePayload(act, entries, -1);
     await updateChoices(layout, models, -1, { forceEnter: true, loosePlayback: true });
-    if (serial !== playbackStepSerial) return false;
+    if (serial !== playbackStepSerial) return abortLooseGateOffer();
     playback.waitingChoice = true;
     $("#stageChoices").classList.add("playable");
     syncEditorToPlaybackStep();
@@ -3532,8 +3607,24 @@ function startSite(manifest) {
     else advancePlaybackFromCurrent();
   }
 
+  function tryAutoPickSingleLooseGateOnStageClick() {
+    if (!playback?.waitingChoice || playback.looseChoicePicking) return false;
+    if (!(playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd)) return false;
+    const act = doc.acts?.[playback.actIndex];
+    if (!act) return false;
+    const entries = playback.looseAtEnd
+      ? looseChoicesAtActEnd(act)
+      : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
+    if (entries.length !== 1) return false;
+    return tryCtrlSkipAutoPickFirstChoice(null, entries[0]);
+  }
+
   function onPlaybackPointer() {
-    if (!playback || playback.waitingChoice || playback.looseChoicePicking) return;
+    if (!playback || playback.looseChoicePicking) return;
+    if (playback.waitingChoice) {
+      tryAutoPickSingleLooseGateOnStageClick();
+      return;
+    }
     if (isPlaybackCtrlHeld()) return;
     if (playback.ignoreAdvanceFrame) {
       playback.ignoreAdvanceFrame = false;
@@ -3970,7 +4061,7 @@ function startSite(manifest) {
       if (!el?.src || el.paused) return;
       const track = playback?.currentBgmGuid || el.dataset.track;
       const meta = track ? soundMeta(track) : null;
-      el.volume = (meta?.soundVolume ?? 1) * siteBgmVolumeScale;
+      applyBgmOutputVolume(meta);
     }
     function wireVolumeSlider(input, scaleRef, onChange) {
       if (!input) return;
@@ -3983,6 +4074,7 @@ function startSite(manifest) {
         onChange?.();
       };
       input.addEventListener("input", sync);
+      input.addEventListener("change", sync);
       sync();
     }
     if (siteMenuBgm) siteMenuBgm.value = "70";
