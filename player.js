@@ -2649,6 +2649,9 @@ function startSite(manifest) {
   // 短音效只解码一次。未就绪的打字声直接跳过，避免切句后补播。
   const shortClips = new Map();
   let soundContext;
+  /** 导出静态页菜单滑条；编辑器内恒为 1 */
+  let siteBgmVolumeScale = 1;
+  let siteSfxVolumeScale = 1;
 
   function unlockShortSounds() {
     if (soundContext?.state === "suspended") soundContext.resume().catch(() => {});
@@ -2698,7 +2701,7 @@ function startSite(manifest) {
     const entry = prepareShortClip(guid, pickRandomClipIndex(guid));
     if (!typing) await entry.ready;
     const meta = soundMeta(guid);
-    const volume = meta?.soundVolume ?? 1;
+    const volume = (meta?.soundVolume ?? 1) * siteSfxVolumeScale;
     const pitch = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     if (entry.buffer) {
       if (soundContext.state !== "running") return;
@@ -2838,7 +2841,7 @@ function startSite(manifest) {
     if (!el) return;
     if (el.src && !el.paused) el.pause();
     el.loop = !!meta?.soundLoop;
-    el.volume = meta?.soundVolume ?? 1;
+    el.volume = (meta?.soundVolume ?? 1) * siteBgmVolumeScale;
     el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     const clip = pickBgmClipIndex(bgmGuid);
     // 静态站点的首曲已有直链，重播时可在本次点击的调用栈中直接播放。
