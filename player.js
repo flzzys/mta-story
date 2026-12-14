@@ -3898,8 +3898,38 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     document.addEventListener("click", resumeBgm, true);
     document.addEventListener("keydown", resumeBgm, true);
     bindStageInteraction();
-    fitStageScale();
-    window.addEventListener("resize", fitStageScale);
+    // 竖屏手机先在可视区内横放整个舞台。浏览器真正切到横屏后自动取消旋转。
+    const phone = navigator.userAgentData?.mobile || /Mobi|iPhone|iPod/i.test(navigator.userAgent)
+      || (navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches
+        && Math.min(screen.width, screen.height) <= 600);
+    const portrait = () => phone && window.innerWidth < window.innerHeight;
+    function layoutSite() {
+      document.body.classList.toggle("phone-portrait", portrait());
+      fitStageScale();
+    }
+    layoutSite();
+    window.addEventListener("resize", layoutSite);
+    document.addEventListener("fullscreenchange", layoutSite);
+    if (window.ResizeObserver) new ResizeObserver(fitStageScale).observe($("#stage"));
+    // 全屏需要真实用户手势。仅申请一次，退出全屏后尊重用户的选择。
+    async function enterPhoneFullscreen() {
+      if (!portrait()) return;
+      document.removeEventListener("click", enterPhoneFullscreen, true);
+      const root = document.documentElement;
+      try {
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+          if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
+          else if (root.webkitRequestFullscreen) await root.webkitRequestFullscreen();
+          else return;
+        }
+        await screen.orientation?.lock?.("landscape");
+      } catch {
+        // iOS 等不支持网页全屏或锁定方向时，继续使用 CSS 横屏。
+      } finally {
+        layoutSite();
+      }
+    }
+    if (phone) document.addEventListener("click", enterPhoneFullscreen, true);
     document.addEventListener("keydown", e => {
       if (!playback || e.repeat) return;
       if (e.key === "Escape") stopPlayback(false);

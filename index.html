@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="data:,"><title>Story</title>
 <style>
 
@@ -249,8 +249,11 @@ body:not(.playback-active) .stage-choices .choice-btn:hover {
 }
 
 *{box-sizing:border-box}
-body{margin:0;background:#000;color:white;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100dvh;overflow:hidden}
-.stage{width:min(100vw,177.77778dvh);border:0;border-radius:0;outline:none;touch-action:manipulation;cursor:pointer}
+html{overflow:hidden;overscroll-behavior:none;background:#000}
+body{margin:0;background:#000;color:white;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;height:100dvh;overflow:hidden}
+.stage{width:min(100vw,177.77778vh);width:min(100vw,177.77778dvh);border:0;border-radius:0;outline:none;touch-action:manipulation;cursor:pointer}
+body.phone-portrait{position:fixed;left:50%;top:50%;width:100vh;width:100dvh;height:100vw;transform:translate(-50%,-50%) rotate(90deg)}
+.phone-portrait .stage{width:min(100vh,177.77778vw);width:min(100dvh,177.77778vw)}
 .hidden,[hidden],audio{display:none!important}
 #cover{position:fixed;inset:0;z-index:40;display:grid;place-content:center;text-align:center;background:radial-gradient(ellipse at top,#223248,#090e16 75%);padding:5vw}
 h1{font-size:clamp(24px,5vw,76px);letter-spacing:.08em;overflow-wrap:anywhere}
