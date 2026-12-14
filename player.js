@@ -2834,7 +2834,9 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     el.volume = meta?.soundVolume ?? 1;
     el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
     const clip = pickBgmClipIndex(bgmGuid);
-    const objectUrl = await ensureBgmObjectUrl(bgmGuid, clip);
+    // 静态站点的首曲已有直链，重播时可在本次点击的调用栈中直接播放。
+    const source = ensureBgmObjectUrl(bgmGuid, clip);
+    const objectUrl = typeof source === "string" ? source : await source;
     if (playback !== session || playback.currentBgmGuid !== bgmGuid) return;
     const url = objectUrl || bgmUrl(bgmGuid);
     el.dataset.track = bgmGuid;
@@ -2842,7 +2844,9 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     try {
       await el.play();
     } catch (e) {
-      console.warn("BGM 播放失败", e);
+      if (playback !== session || session.currentBgmGuid !== bgmGuid) return;
+      if (e.name === "NotAllowedError") el.dispatchEvent(new Event("bgmblocked"));
+      else if (e.name !== "AbortError") console.warn("BGM 播放失败", e);
     }
   }
 
@@ -3571,6 +3575,12 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
 
     $("#stage")?.focus();
     startPlaybackCtrlSkipLoop();
+    // 在开场背景和淡入之前请求首句配乐。门前选项尚未选择时，不抢播锚点的音乐。
+    const opening = doc.acts[startAct];
+    const first = opening?.steps?.[startStep];
+    if (first?.bgmGuid && !shouldOfferLooseGateBefore(opening, startStep)
+        && !isStepHeldForActEndLooseGate(opening, startAct, startStep))
+      void applyPlaybackStepBgm(first).catch(e => console.warn("配乐加载失败", e));
     warmPlaybackWindow(startAct, startStep);
     unlockShortSounds();
     await enterPlaybackAct(startAct, startStep);
@@ -3821,7 +3831,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     stage.dataset.interactionBound = "1";
     stage.addEventListener("dragstart", (e) => e.preventDefault());
     stage.addEventListener("selectstart", (e) => e.preventDefault());
-    stage.addEventListener("click", () => onStageClick());
+    stage.addEventListener("click", e => { if (!e.defaultPrevented) onStageClick(); });
   }
 
     const editGeneration = 0;
@@ -3843,11 +3853,6 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     function warmPlaybackBgm(guid) {
       const url = bgmUrl(guid);
       if (!url || warmTracks.has(url)) return;
-      if (!playback.currentBgmGuid && !stageBgm().src) {
-        // 首曲直接用舞台元素流式缓冲，不等整首下载完。
-        stageBgm().src = url;
-        return;
-      }
       if (location.protocol === "file:" || stageBgm().getAttribute("src") === url) return;
       // 之后的曲目后台下载，切换时复用同一个请求。
       const task = fetch(url, { priority: "low" }).then(async response => {
@@ -3882,6 +3887,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     }[lang] || "重新播放";
     function updateActActionButtons() {
       cover.hidden = !!playback;
+      enableBgm.hidden = true;
       if (!playback) {
         begin.textContent = replayLabel;
         begin.focus();
@@ -3889,11 +3895,26 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     }
     document.title = $("#title").textContent = doc.title;
     begin.onclick = () => startPlayback();
-    // 无交互时浏览器可能拒绝有声播放，下一次手势只恢复当前曲目。
-    function resumeBgm() {
-      const audio = stageBgm();
-      if (playback?.currentBgmGuid && audio.dataset.track === playback.currentBgmGuid && audio.paused && !audio.ended)
-        audio.play().catch(() => {});
+    // 只有浏览器明确拒绝自动播放时，首次点按才专用于开声音。全屏手势照常传递。
+    const audio = stageBgm();
+    const enableBgm = $("#enableBgm") || document.body.appendChild(document.createElement("button"));
+    enableBgm.id = "enableBgm";
+    enableBgm.hidden = true;
+    enableBgm.textContent = {
+      English: "Tap for music", Japanese: "タップで音楽を再生",
+      Russian: "Включить музыку", Chinese_Traditional: "點按開啟音樂",
+    }[lang] || "点按开启音乐";
+    audio.addEventListener("bgmblocked", () => { enableBgm.hidden = false; });
+    audio.addEventListener("playing", () => { enableBgm.hidden = true; });
+    audio.addEventListener("emptied", () => { if (!playback) enableBgm.hidden = true; });
+    function resumeBgm(e) {
+      if (e.type === "keydown" && (e.repeat || !["Enter", " "].includes(e.key))) return;
+      if (!playback?.currentBgmGuid || audio.dataset.track !== playback.currentBgmGuid
+          || !audio.paused || audio.ended) return;
+      if (!enableBgm.hidden) e.preventDefault();
+      audio.play().catch(err => {
+        if (err.name !== "NotAllowedError" && err.name !== "AbortError") console.warn("配乐播放失败", err);
+      });
     }
     document.addEventListener("click", resumeBgm, true);
     document.addEventListener("keydown", resumeBgm, true);
@@ -3931,7 +3952,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     }
     if (phone) document.addEventListener("click", enterPhoneFullscreen, true);
     document.addEventListener("keydown", e => {
-      if (!playback || e.repeat) return;
+      if (!playback || e.repeat || e.defaultPrevented) return;
       if (e.key === "Escape") stopPlayback(false);
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
