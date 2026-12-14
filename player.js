@@ -2687,11 +2687,8 @@ function startSite(manifest) {
     if (soundContext?.state === "suspended") soundContext.resume().catch(() => {});
   }
 
-  /** iOS（含 Chrome）上 MediaElementSource 接配乐易失真，改用原生 volume。 */
-  function useBgmElementVolumeOnly() {
-    if (useBgmElementVolumeOnly._v !== undefined) return useBgmElementVolumeOnly._v;
-    useBgmElementVolumeOnly._v = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-    return useBgmElementVolumeOnly._v;
+  function bgmElementVolumeUnsupported() {
+    return /iPhone|iPad|iPod/i.test(navigator.userAgent);
   }
 
   function retryBlockedBgmIfNeeded() {
@@ -2701,16 +2698,18 @@ function startSite(manifest) {
     el.play().then(() => { bgmPlayBlocked = false; }).catch(() => {});
   }
 
-  /** 移动浏览器常忽略 media 元素的 volume，改由 Web Audio 增益控制。 */
+  /** 移动浏览器（尤其 iOS）常忽略 media 元素的 volume，改由 Web Audio 增益控制。 */
   function ensureBgmOutputGraph() {
     const el = stageBgm();
     const ctx = ensureSoundContext();
-    if (useBgmElementVolumeOnly() || !el || !ctx || bgmMediaGain) return;
+    if (!el || !ctx || bgmMediaGain) return;
     try {
       const src = ctx.createMediaElementSource(el);
       bgmMediaGain = ctx.createGain();
       src.connect(bgmMediaGain).connect(ctx.destination);
       el.volume = 1;
+      // iOS 上元素直通与 Web Audio 并行输出易失真；增益只走图，元素静音。
+      if (bgmElementVolumeUnsupported()) el.muted = true;
     } catch { bgmMediaGain = null; }
   }
 
@@ -2721,12 +2720,16 @@ function startSite(manifest) {
   function applyBgmOutputVolume(meta) {
     const el = stageBgm();
     if (!el) return;
+    unlockShortSounds();
     const volume = bgmOutputVolumeValue(meta);
     ensureBgmOutputGraph();
     if (bgmMediaGain) {
       bgmMediaGain.gain.value = volume;
       el.volume = 1;
-    } else el.volume = volume;
+    } else {
+      el.muted = false;
+      el.volume = volume;
+    }
   }
 
   function currentBgmOutputVolume() {
@@ -2740,7 +2743,10 @@ function startSite(manifest) {
     if (bgmMediaGain) {
       bgmMediaGain.gain.value = volume;
       el.volume = 1;
-    } else el.volume = volume;
+    } else {
+      el.muted = false;
+      el.volume = volume;
+    }
   }
 
   function applyShortElementVolume(el, volume) {
@@ -2751,12 +2757,16 @@ function startSite(manifest) {
         el._outputGain = ctx.createGain();
         src.connect(el._outputGain).connect(ctx.destination);
         el.volume = 1;
+        if (bgmElementVolumeUnsupported()) el.muted = true;
       } catch { /* 已接入或不可用 */ }
     }
     if (el._outputGain) {
       el._outputGain.gain.value = volume;
       el.volume = 1;
-    } else el.volume = volume;
+    } else {
+      el.muted = false;
+      el.volume = volume;
+    }
   }
 
   function prepareShortClip(guid, clip) {
@@ -4134,7 +4144,7 @@ function startSite(manifest) {
     if (siteMenuStories) siteMenuStories.hidden = !storyList.length;
     function applySiteBgmVolume() {
       const el = stageBgm();
-      if (!el?.src || el.paused) return;
+      if (!el?.src) return;
       const track = playback?.currentBgmGuid || el.dataset.track;
       const meta = track ? soundMeta(track) : null;
       applyBgmOutputVolume(meta);
