@@ -4004,7 +4004,15 @@ function startSite(manifest) {
       English: "Replay", Japanese: "もう一度",
       Russian: "Ещё раз", Chinese_Traditional: "重新播放",
     }[lang] || "重新播放";
+    let openMenuAfterPlaybackEnd = false;
     function updateActActionButtons() {
+      if (!playback && openMenuAfterPlaybackEnd) {
+        openMenuAfterPlaybackEnd = false;
+        cover.hidden = true;
+        enableBgm.hidden = true;
+        openSiteMenu();
+        return;
+      }
       cover.hidden = !!playback;
       enableBgm.hidden = true;
       if (!playback) {
@@ -4055,7 +4063,7 @@ function startSite(manifest) {
       siteMenu.addEventListener("click", e => { if (e.target === siteMenu) closeSiteMenu(); });
       $("#siteMenuPanel")?.addEventListener("click", e => e.stopPropagation());
     }
-    if (siteMenuStories) siteMenuStories.hidden = storyList.length <= 1;
+    if (siteMenuStories) siteMenuStories.hidden = !storyList.length;
     function applySiteBgmVolume() {
       const el = stageBgm();
       if (!el?.src || el.paused) return;
@@ -4190,6 +4198,13 @@ function startSite(manifest) {
         onPlaybackPointer();
       }
     });
+    {
+      const finishNaturally = finishPlaybackNaturally;
+      finishPlaybackNaturally = async () => {
+        openMenuAfterPlaybackEnd = true;
+        await finishNaturally();
+      };
+    }
     void startPlayback();
   }
 startSite(window.story);
