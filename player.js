@@ -2664,6 +2664,9 @@ function startSite(manifest) {
   /** 导出静态页菜单滑条；编辑器内恒为 1 */
   let siteBgmVolumeScale = 1;
   let siteSfxVolumeScale = 1;
+  /** 静态页：首句对白展示后再尝试配乐，以便点按推进时带上用户手势 */
+  let siteDeferBgmUntilAdvance = false;
+  let bgmPlayBlocked = false;
 
   function ensureSoundContext() {
     if (soundContext !== undefined) return soundContext;
@@ -2684,11 +2687,25 @@ function startSite(manifest) {
     if (soundContext?.state === "suspended") soundContext.resume().catch(() => {});
   }
 
+  /** iOS（含 Chrome）上 MediaElementSource 接配乐易失真，改用原生 volume。 */
+  function useBgmElementVolumeOnly() {
+    if (useBgmElementVolumeOnly._v !== undefined) return useBgmElementVolumeOnly._v;
+    useBgmElementVolumeOnly._v = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    return useBgmElementVolumeOnly._v;
+  }
+
+  function retryBlockedBgmIfNeeded() {
+    const el = stageBgm();
+    if (!bgmPlayBlocked || !playback?.currentBgmGuid || !el?.src || el.dataset.track !== playback.currentBgmGuid
+        || !el.paused || el.ended) return;
+    el.play().then(() => { bgmPlayBlocked = false; }).catch(() => {});
+  }
+
   /** 移动浏览器常忽略 media 元素的 volume，改由 Web Audio 增益控制。 */
   function ensureBgmOutputGraph() {
     const el = stageBgm();
     const ctx = ensureSoundContext();
-    if (!el || !ctx || bgmMediaGain) return;
+    if (useBgmElementVolumeOnly() || !el || !ctx || bgmMediaGain) return;
     try {
       const src = ctx.createMediaElementSource(el);
       bgmMediaGain = ctx.createGain();
@@ -2867,6 +2884,7 @@ function startSite(manifest) {
   function stopStoryBgm() {
     const el = stageBgm();
     if (!el) return;
+    bgmPlayBlocked = false;
     el.pause();
     delete el.dataset.track;
     el.removeAttribute("src");
@@ -2928,9 +2946,10 @@ function startSite(manifest) {
     if (el.getAttribute("src") !== url) el.src = url;
     try {
       await el.play();
+      bgmPlayBlocked = false;
     } catch (e) {
       if (playback !== session || session.currentBgmGuid !== bgmGuid) return;
-      if (e.name === "NotAllowedError") el.dispatchEvent(new Event("bgmblocked"));
+      if (e.name === "NotAllowedError") bgmPlayBlocked = true;
       else if (e.name !== "AbortError") console.warn("BGM 播放失败", e);
     }
   }
@@ -2952,7 +2971,7 @@ function startSite(manifest) {
    * 若会话尚无 BGM（例如从幕中某句点开播放），仅在本幕步序内向前回填，不按剧情图最短路径跨分支推断。
    */
   async function applyPlaybackStepBgm(step) {
-    if (!playback) return;
+    if (!playback || playback.bgmDeferred) return;
     const act = doc.acts?.[playback.actIndex];
     let guid = (step?.bgmGuid || "").trim();
     if (!guid) {
@@ -3169,6 +3188,7 @@ function startSite(manifest) {
       await finishPlaybackNaturally();
       return;
     }
+    if (playback.bgmDeferred && playback.stepIndex !== playback.bgmDeferAtStep) playback.bgmDeferred = false;
 
     if (
       !refresh &&
@@ -3514,6 +3534,7 @@ function startSite(manifest) {
 
   function advancePlaybackFromCurrent() {
     if (!playback?.awaitingAdvance || playback.finishing || playback.waitingChoice || dialogTyping.isTyping) return;
+    if (playback.bgmDeferred) playback.bgmDeferred = false;
     // 同步消费本句的推进机会，避免连点和 Ctrl 在跨幕淡出期间重复发起跳转。
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
@@ -3663,6 +3684,7 @@ function startSite(manifest) {
   }
 
   function onPlaybackPointer() {
+    retryBlockedBgmIfNeeded();
     if (!playback || playback.looseChoicePicking) return;
     if (playback.waitingChoice) {
       tryAutoPickSingleLooseGateOnStageClick();
@@ -3721,6 +3743,8 @@ function startSite(manifest) {
       recordingAutoAdvance: opts.recordingAutoAdvance === true,
       choiceOfferToken: 0,
       choiceOfferStepIndex: -1,
+      bgmDeferred: siteDeferBgmUntilAdvance,
+      bgmDeferAtStep: siteDeferBgmUntilAdvance ? startStep : -1,
     };
     document.body.classList.add("playback-active");
     updateActActionButtons();
@@ -3731,7 +3755,7 @@ function startSite(manifest) {
     // 在开场背景和淡入之前请求首句配乐。门前选项尚未选择时，不抢播锚点的音乐。
     const opening = doc.acts[startAct];
     const first = opening?.steps?.[startStep];
-    if (first?.bgmGuid && !shouldOfferLooseGateBefore(opening, startStep)
+    if (!playback.bgmDeferred && first?.bgmGuid && !shouldOfferLooseGateBefore(opening, startStep)
         && !isStepHeldForActEndLooseGate(opening, startAct, startStep))
       void applyPlaybackStepBgm(first).catch(e => console.warn("配乐加载失败", e));
     warmPlaybackWindow(startAct, startStep);
@@ -4054,12 +4078,10 @@ function startSite(manifest) {
       if (!playback && openMenuAfterPlaybackEnd) {
         openMenuAfterPlaybackEnd = false;
         cover.hidden = true;
-        enableBgm.hidden = true;
         openSiteMenu();
         return;
       }
       cover.hidden = !!playback;
-      enableBgm.hidden = true;
       if (!playback) {
         begin.textContent = replayLabel;
         begin.focus();
@@ -4071,6 +4093,7 @@ function startSite(manifest) {
     }
     refreshStoryChrome();
     begin.onclick = () => startPlayback();
+    siteDeferBgmUntilAdvance = true;
     siteBgmVolumeScale = 0.7;
     siteSfxVolumeScale = 1;
     const siteMenuBtn = $("#siteMenuBtn"), siteMenu = $("#siteMenu"), siteMenuStoryList = $("#siteMenuStoryList");
@@ -4162,41 +4185,18 @@ function startSite(manifest) {
       if (!entry) return;
       const same = entry.guid === activeStoryGuid;
       closeSiteMenu();
-      if (same) {
-        if (!playback) startPlayback();
-        return;
+      if (!same) {
+        if (playback) stopPlayback(false);
+        activeStoryGuid = entry.guid;
+        doc = entry.doc;
+        catalog = entry.catalog;
+        portraitTops = entry.portraitTops || {};
+        refreshStoryChrome();
+      } else if (playback) {
+        stopPlayback(false);
       }
-      if (playback) stopPlayback(false);
-      activeStoryGuid = entry.guid;
-      doc = entry.doc;
-      catalog = entry.catalog;
-      portraitTops = entry.portraitTops || {};
-      refreshStoryChrome();
       startPlayback();
     }
-    // 只有浏览器明确拒绝自动播放时，首次点按才专用于开声音。全屏手势照常传递。
-    const audio = stageBgm();
-    const enableBgm = $("#enableBgm") || document.body.appendChild(document.createElement("button"));
-    enableBgm.id = "enableBgm";
-    enableBgm.hidden = true;
-    enableBgm.textContent = {
-      English: "Tap for music", Japanese: "タップで音楽を再生",
-      Russian: "Включить музыку", Chinese_Traditional: "點按開啟音樂",
-    }[lang] || "点按开启音乐";
-    audio.addEventListener("bgmblocked", () => { enableBgm.hidden = false; });
-    audio.addEventListener("playing", () => { enableBgm.hidden = true; });
-    audio.addEventListener("emptied", () => { if (!playback) enableBgm.hidden = true; });
-    function resumeBgm(e) {
-      if (e.type === "keydown" && (e.repeat || !["Enter", " "].includes(e.key))) return;
-      if (!playback?.currentBgmGuid || audio.dataset.track !== playback.currentBgmGuid
-          || !audio.paused || audio.ended) return;
-      if (!enableBgm.hidden) e.preventDefault();
-      audio.play().catch(err => {
-        if (err.name !== "NotAllowedError" && err.name !== "AbortError") console.warn("配乐播放失败", err);
-      });
-    }
-    document.addEventListener("click", resumeBgm, true);
-    document.addEventListener("keydown", resumeBgm, true);
     bindStageInteraction();
     // 竖屏手机先在可视区内横放整个舞台。浏览器真正切到横屏后自动取消旋转。
     const phone = navigator.userAgentData?.mobile || /Mobi|iPhone|iPod/i.test(navigator.userAgent)

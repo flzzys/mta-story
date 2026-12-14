@@ -259,8 +259,6 @@ body.phone-portrait{position:fixed;left:50%;top:50%;width:100vh;width:100dvh;hei
 h1{font-size:clamp(24px,5vw,76px);letter-spacing:.08em;overflow-wrap:anywhere}
 button{justify-self:center;cursor:pointer;background:#f8d17c;color:#181921;font-size:clamp(16px,1.5vw,24px);padding:.65em 2em;border:none;border-radius:4px;font-weight:600}
 button:hover{background:#ffe7b4}
-#enableBgm{position:fixed;z-index:35;top:max(8px,env(safe-area-inset-top));right:max(12px,env(safe-area-inset-right));font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation}
-#enableBgm::before{content:"♫";margin-right:.5em}
 #siteMenuBtn{position:fixed;z-index:45;top:max(8px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation}
 #siteMenu{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:5vw;background:#000c}
 #siteMenuPanel{min-width:min(92vw,28rem);max-width:40rem;max-height:min(80vh,80dvh);overflow:auto;padding:1.25rem 1.5rem;background:#12151df0;border:1px solid #f8d17c55;border-radius:8px}
@@ -276,7 +274,7 @@ button:hover{background:#ffe7b4}
 #siteMenuStoryList button:hover{background:#283042;border-color:#f8d17c88}
 </style></head><body>
 
-      <audio id="stageBgm" class="hidden-audio" preload="auto"></audio>
+      <audio id="stageBgm" class="hidden-audio" preload="auto" playsinline webkit-playsinline></audio>
       <div id="stage" class="stage" tabindex="0" aria-label="剧情舞台">
         <div id="stageInner" class="stage-inner">
           <img id="stageBg" class="stage-bg" alt="" draggable="false" />
@@ -303,6 +301,5 @@ button:hover{background:#ffe7b4}
 </section>
 <section id="siteMenuStories"><h3 id="siteMenuStoriesTitle"></h3><div id="siteMenuStoryList"></div></section>
 </div></div>
-<button id="enableBgm" hidden></button>
 <div id="cover" hidden><h1 id="title"></h1><button id="begin"></button></div>
 <script src="story.js"></script><script src="player.js"></script></body></html>
