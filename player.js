@@ -3927,52 +3927,96 @@ function startSite(manifest) {
     }
     refreshStoryChrome();
     begin.onclick = () => startPlayback();
-    const pickStory = $("#pickStory"), storyPicker = $("#storyPicker"), storyPickerList = $("#storyPickerList");
-    const pickStoryHint = {
-      English: "Stories (Esc)", Japanese: "ストーリー (Esc)",
-      Russian: "Сюжеты (Esc)", Chinese_Traditional: "選擇劇情 (Esc)",
-    }[lang] || "选择剧情 (Esc)";
-    const pickerTitle = {
-      English: "Choose story", Japanese: "ストーリー選択",
-      Russian: "Выбор сюжета", Chinese_Traditional: "選擇劇情",
-    }[lang] || "选择剧情";
-    if (pickStory) {
-      pickStory.textContent = pickStoryHint;
-      pickStory.hidden = storyList.length <= 1;
-      pickStory.onclick = e => { e.stopPropagation(); toggleStoryPicker(); };
+    siteBgmVolumeScale = 0.7;
+    siteSfxVolumeScale = 1;
+    const siteMenuBtn = $("#siteMenuBtn"), siteMenu = $("#siteMenu"), siteMenuStoryList = $("#siteMenuStoryList");
+    const siteMenuStories = $("#siteMenuStories");
+    const siteMenuBgm = $("#siteMenuBgm"), siteMenuSfx = $("#siteMenuSfx");
+    const menuBtnLabel = {
+      English: "Menu (Esc)", Japanese: "メニュー (Esc)",
+      Russian: "Меню (Esc)", Chinese_Traditional: "選單 (Esc)",
+    }[lang] || "菜单 (Esc)";
+    const menuTitle = {
+      English: "Menu", Japanese: "メニュー",
+      Russian: "Меню", Chinese_Traditional: "選單",
+    }[lang] || "菜单";
+    const menuBgmLabel = {
+      English: "Music", Japanese: "音楽",
+      Russian: "Музыка", Chinese_Traditional: "音樂",
+    }[lang] || "音乐";
+    const menuSfxLabel = {
+      English: "Sound effects", Japanese: "効果音",
+      Russian: "Эффекты", Chinese_Traditional: "音效",
+    }[lang] || "音效";
+    const menuStoriesTitle = {
+      English: "Story", Japanese: "ストーリー",
+      Russian: "Сюжет", Chinese_Traditional: "劇情",
+    }[lang] || "剧情";
+    if (siteMenuBtn) {
+      siteMenuBtn.textContent = menuBtnLabel;
+      siteMenuBtn.onclick = e => { e.stopPropagation(); toggleSiteMenu(); };
     }
-    if (storyPicker) {
-      $("#storyPickerTitle").textContent = pickerTitle;
-      storyPicker.addEventListener("click", e => { if (e.target === storyPicker) closeStoryPicker(); });
+    if (siteMenu) {
+      $("#siteMenuTitle").textContent = menuTitle;
+      $("#siteMenuBgmLabel").textContent = menuBgmLabel;
+      $("#siteMenuSfxLabel").textContent = menuSfxLabel;
+      $("#siteMenuStoriesTitle").textContent = menuStoriesTitle;
+      siteMenu.addEventListener("click", e => { if (e.target === siteMenu) closeSiteMenu(); });
+      $("#siteMenuPanel")?.addEventListener("click", e => e.stopPropagation());
     }
-    function renderStoryPickerList() {
-      if (!storyPickerList) return;
-      storyPickerList.replaceChildren();
+    if (siteMenuStories) siteMenuStories.hidden = storyList.length <= 1;
+    function applySiteBgmVolume() {
+      const el = stageBgm();
+      if (!el?.src || el.paused) return;
+      const track = playback?.currentBgmGuid || el.dataset.track;
+      const meta = track ? soundMeta(track) : null;
+      el.volume = (meta?.soundVolume ?? 1) * siteBgmVolumeScale;
+    }
+    function wireVolumeSlider(input, scaleRef, onChange) {
+      if (!input) return;
+      const readout = input.nextElementSibling;
+      const sync = () => {
+        const v = Number(input.value) / 100;
+        if (scaleRef === "bgm") siteBgmVolumeScale = v;
+        else siteSfxVolumeScale = v;
+        if (readout) readout.textContent = input.value + "%";
+        onChange?.();
+      };
+      input.addEventListener("input", sync);
+      sync();
+    }
+    if (siteMenuBgm) siteMenuBgm.value = "70";
+    if (siteMenuSfx) siteMenuSfx.value = "100";
+    wireVolumeSlider(siteMenuBgm, "bgm", applySiteBgmVolume);
+    wireVolumeSlider(siteMenuSfx, "sfx");
+    function renderSiteMenuStories() {
+      if (!siteMenuStoryList) return;
+      siteMenuStoryList.replaceChildren();
       for (const entry of storyList) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.textContent = entry.title || entry.doc?.title || "Story";
         btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
-        storyPickerList.appendChild(btn);
+        siteMenuStoryList.appendChild(btn);
       }
     }
-    function closeStoryPicker() {
-      if (storyPicker) storyPicker.hidden = true;
+    function closeSiteMenu() {
+      if (siteMenu) siteMenu.hidden = true;
     }
-    function openStoryPicker() {
-      if (storyList.length <= 1 || !storyPicker) return;
-      renderStoryPickerList();
-      storyPicker.hidden = false;
+    function openSiteMenu() {
+      if (!siteMenu) return;
+      renderSiteMenuStories();
+      siteMenu.hidden = false;
     }
-    function toggleStoryPicker() {
-      if (!storyPicker || storyList.length <= 1) return;
-      if (storyPicker.hidden) openStoryPicker();
-      else closeStoryPicker();
+    function toggleSiteMenu() {
+      if (!siteMenu) return;
+      if (siteMenu.hidden) openSiteMenu();
+      else closeSiteMenu();
     }
     function activateStory(entry) {
       if (!entry) return;
       const same = entry.guid === activeStoryGuid;
-      closeStoryPicker();
+      closeSiteMenu();
       if (same) {
         if (!playback) startPlayback();
         return;
@@ -4044,15 +4088,8 @@ function startSite(manifest) {
     document.addEventListener("keydown", e => {
       if (e.repeat || e.defaultPrevented) return;
       if (e.key === "Escape") {
-        if (storyList.length > 1) {
-          e.preventDefault();
-          toggleStoryPicker();
-          return;
-        }
-        if (playback) {
-          e.preventDefault();
-          stopPlayback(false);
-        }
+        e.preventDefault();
+        toggleSiteMenu();
         return;
       }
       if (!playback) return;
