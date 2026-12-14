@@ -3047,6 +3047,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     const fadeCfg = actBackgroundFadeCfg();
     const fadeOut = !playback.firstActEnter;
     playback.firstActEnter = false;
+    playback.awaitingAdvance = false;
     setAdvancePrompt(false);
     stopTyping();
 
@@ -3074,6 +3075,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
   async function playPlaybackStep(refresh = false) {
     if (!playback) return;
     const serial = ++playbackStepSerial;
+    if (!refresh) playback.awaitingAdvance = false;
     stageRenderSerial++;
     hideEmotionBubble();
     const act = doc.acts[playback.actIndex];
@@ -3088,7 +3090,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
       isStepHeldForActEndLooseGate(act, playback.actIndex, playback.stepIndex)
     ) {
       const offered = await offerActEndLooseGateIfNeeded();
-      if (offered) return;
+      if (offered || serial !== playbackStepSerial) return;
       await advancePlaybackLinear();
       return;
     }
@@ -3104,7 +3106,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
       ) {
         playback.shownLooseGates.add(gateKey);
         const offered = await showPlaybackLooseChoices({ stepIndex: playback.stepIndex, atEnd: false });
-        if (offered) return;
+        if (offered || serial !== playbackStepSerial) return;
         playback.shownLooseGates.delete(gateKey);
       }
     }
@@ -3193,7 +3195,6 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     playback.looseBeforeStepIndex = atEnd ? -1 : stepIndex;
     playback.looseAtEnd = !!atEnd;
     if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(null, entries[0])) return true;
-    playback.waitingChoice = true;
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
 
@@ -3222,6 +3223,8 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
 
     const { layout, models } = buildLooseChoiceStagePayload(act, entries, -1);
     await updateChoices(layout, models, -1, { forceEnter: true, loosePlayback: true });
+    if (serial !== playbackStepSerial) return false;
+    playback.waitingChoice = true;
     $("#stageChoices").classList.add("playable");
     syncEditorToPlaybackStep();
     return true;
@@ -3281,7 +3284,6 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     const act = doc.acts[playback.actIndex];
     const step = act?.steps?.[playback.stepIndex];
     if (!step?.choices?.length) return;
-    playback.waitingChoice = true;
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
     const preview = await fetchActPreview(act, playback.stepIndex, 0);
@@ -3300,6 +3302,8 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
     await updateChoices(preview.showChoices ? preview.choices || [] : [], step.choices, -1, {
       forceEnter: true,
     });
+    if (serial !== playbackStepSerial) return;
+    playback.waitingChoice = true;
     $("#stageChoices").classList.add("playable");
   }
 
@@ -3388,7 +3392,10 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
   }
 
   function advancePlaybackFromCurrent() {
-    if (!playback) return;
+    if (!playback?.awaitingAdvance || playback.finishing || playback.waitingChoice || dialogTyping.isTyping) return;
+    // 同步消费本句的推进机会，避免连点和 Ctrl 在跨幕淡出期间重复发起跳转。
+    playback.awaitingAdvance = false;
+    setAdvancePrompt(false);
     const act = doc.acts[playback.actIndex];
     const step = act?.steps?.[playback.stepIndex];
     if (!step) {
@@ -3494,16 +3501,16 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
 
   /** 按住 Ctrl：按视觉设置间隔推进（先打完字再下一句；遇选项自动选第一项）。 */
   function tickPlaybackCtrlFastSkip(dt) {
-    if (!isPlaybackCtrlHeld()) {
+    if (!isPlaybackCtrlHeld() || playback.looseChoicePicking ||
+        (!playback.awaitingAdvance && !playback.waitingChoice)) {
       playbackCtrlSkipTimer = 0;
       return;
     }
-    if (playback.looseChoicePicking) return;
 
     const interval = ctrlFastSkipIntervalSec();
     playbackCtrlSkipTimer += dt;
     if (playbackCtrlSkipTimer < interval) return;
-    playbackCtrlSkipTimer -= interval;
+    playbackCtrlSkipTimer %= interval;
 
     if (playback.waitingChoice) {
       tryCtrlSkipAutoPickWaitingChoice();
@@ -3590,6 +3597,7 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
   async function finishPlaybackNaturally() {
     if (!playback || playback.finishing) return;
     playback.finishing = true;
+    playback.awaitingAdvance = false;
     const session = playback;
     const fadeCfg = actBackgroundFadeCfg();
     if (fadeCfg.enabled && fadeCfg.duration > 0) {
@@ -3707,12 +3715,14 @@ function startSite({ doc, catalog, media, lang, portraitTops }) {
         const playConfirm = bindChoiceBtnSounds(el, { host, index: i, choices: list });
         el.onclick = (ev) => {
           ev.stopPropagation();
-          if (!playback?.waitingChoice) return;
+          if (!playback?.waitingChoice || playback.looseChoicePicking) return;
+          const session = playback;
           playConfirm();
           playback.ignoreAdvanceFrame = true;
           playback.looseChoicePicking = true;
           host.classList.remove("playable");
           playChoiceSelectedExit(host, el, () => {
+            if (playback !== session || !session.waitingChoice) return;
             const loosePick =
               opts.loosePlayback ||
               playback.looseBeforeStepIndex >= 0 ||
