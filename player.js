@@ -1,0 +1,3804 @@
+// 浏览器和独立服务共用；路径/状态规则与 Unity StoryAccessoryState、StorySequenceBranchLayout 对齐。
+(() => {
+  function apply(before, step, actIndex, stepIndex) {
+    if (!step?.portraitAccessories?.length) return before || [];
+    const active = new Map((before || []).map(item => [item.instanceId, item]));
+    step.portraitAccessories.forEach((op, i) => {
+      if (!op) return;
+      const key = op.instanceId?.trim();
+      if (op.remove) {
+        if (key) active.delete(key);
+        return;
+      }
+      const accessoryId = op.accessoryId?.trim();
+      if (!op.characterGuid || !accessoryId) return;
+      const instanceId = key || `legacy:${actIndex}:${stepIndex}:${i}`;
+      active.set(instanceId, { instanceId, characterGuid: op.characterGuid, accessoryId,
+        offsetX: op.offsetX ?? 0, offsetY: op.offsetY ?? 0 });
+    });
+    return [...active.values()];
+  }
+
+  // 从已认领的 branch 首句起，沿 nextStepId 独占链继续 nested（与 StorySequenceBranchLayout.ClaimNextChain 一致）。
+  function nestExclusiveChainFrom(steps, ids, inbound, refs, nested, nextChild, nextParent, start) {
+    let cur = start;
+    while (true) {
+      const next = ids.get(steps[cur]?.nextStepId);
+      if (next == null || nested[next] || refs[next] || inbound[next] >= 2) break;
+      nested[next] = true;
+      nextChild[cur] = next;
+      nextParent[next] = cur;
+      cur = next;
+    }
+  }
+
+  function buildStoryTreeLinks(steps = [], looseChoices = []) {
+    const n = steps.length;
+    const nested = Array(n).fill(false), nextChild = Array(n).fill(-1), nextParent = Array(n).fill(-1);
+    const choiceOwnerStep = Array(n).fill(-1), choiceOwnerChoice = Array(n).fill(-1), choiceChild = new Map();
+    const ids = new Map(), inbound = Array(n).fill(0), refs = Array(n).fill(0);
+    steps.forEach((s, i) => { if (s?.id && !ids.has(s.id)) ids.set(s.id, i); });
+    for (const step of steps) {
+      if (ids.has(step?.nextStepId)) inbound[ids.get(step.nextStepId)]++;
+      for (const ch of step?.choices || []) if (ids.has(ch?.targetStepId)) refs[ids.get(ch.targetStepId)]++;
+    }
+    for (const loose of looseChoices || []) if (ids.has(loose?.targetStepId)) refs[ids.get(loose.targetStepId)]++;
+    steps.forEach((step, i) => (step?.choices || []).forEach((choice, c) => {
+      let cur = ids.get(choice?.targetStepId);
+      if (cur == null || cur === i || nested[cur] || refs[cur] > 1) return;
+      nested[cur] = true;
+      choiceOwnerStep[cur] = i;
+      choiceOwnerChoice[cur] = c;
+      choiceChild.set(`${i}:${c}`, cur);
+      nestExclusiveChainFrom(steps, ids, inbound, refs, nested, nextChild, nextParent, cur);
+    }));
+    for (const loose of looseChoices || []) {
+      const cur = ids.get(loose?.targetStepId);
+      if (cur == null || nested[cur] || refs[cur] > 1) continue;
+      nested[cur] = true;
+      nestExclusiveChainFrom(steps, ids, inbound, refs, nested, nextChild, nextParent, cur);
+    }
+    return { nested, nextChild, nextParent, choiceOwnerStep, choiceOwnerChoice, choiceChild,
+      getChoiceChild: (s, c) => choiceChild.get(`${s}:${c}`) ?? -1 };
+  }
+
+  // 同一有向图既用于直接点选某句时选一条代表路径，也用于列出合流点其他来源的饰品。
+  function graph(acts) {
+    const byId = new Map(), at = [], incoming = new Map();
+    for (const [a, act] of acts.entries()) {
+      const ids = new Map(), steps = act?.steps || [];
+      at.push(steps.map((step, s) => {
+        const node = { a, s, step, next: [] };
+        if (step?.id && !ids.has(step.id)) ids.set(step.id, node);
+        if (step?.id && !byId.has(step.id)) byId.set(step.id, node);
+        return node;
+      }));
+      at[a].ids = ids;
+    }
+    function linearPredecessorIndex(steps, nested, anchorIdx) {
+      if (anchorIdx >= (steps?.length ?? 0)) {
+        let last = (steps?.length ?? 0) - 1;
+        while (last >= 0 && nested[last]) last--;
+        return last >= 0 ? last : 0;
+      }
+      let prev = anchorIdx - 1;
+      while (prev >= 0 && nested[prev]) prev--;
+      return prev >= 0 ? prev : 0;
+    }
+
+    at.forEach((act, a) => {
+      const steps = acts[a]?.steps || [];
+      const looseList = acts[a]?.looseChoices || [];
+      const { nested } = buildStoryTreeLinks(steps, looseList);
+      const idToIdx = new Map();
+      steps.forEach((st, i) => {
+        const id = (st?.id || "").trim();
+        if (id) idToIdx.set(id, i);
+      });
+      let linear = at[a + 1]?.[0];
+      for (let s = act.length - 1; s >= 0; s--) {
+        const node = act[s], step = node.step;
+        const targets = step?.choices?.length ? step.choices.filter(Boolean).map(ch => ch.targetStepId)
+          : [step?.speakerGuid || step?.text || step?.displayText ? step?.nextStepId : ""];
+        for (const id of targets) {
+          let next = id && (act.ids.get(id) || byId.get(id));
+          if (!next || (next.a === a && next.s < s && !nested[s] && !nested[next.s])) next = linear;
+          if (next && !node.next.includes(next)) node.next.push(next);
+        }
+        if (!nested[s]) linear = node;
+      }
+      for (const loose of looseList) {
+        const targetId = (loose?.targetStepId || "").trim();
+        if (!targetId) continue;
+        const targetNode = act.ids.get(targetId) || byId.get(targetId);
+        if (!targetNode) continue;
+        const anchorId = (loose?.rootBeforeStepId || "").trim();
+        const anchorIdx = anchorId ? idToIdx.get(anchorId) : steps.length;
+        const fromIdx = linearPredecessorIndex(steps, nested, anchorIdx ?? steps.length);
+        const fromNode = act[fromIdx];
+        if (fromNode && targetNode && !fromNode.next.includes(targetNode)) fromNode.next.push(targetNode);
+      }
+    });
+    const start = at[0]?.[0], parent = new Map(), queue = [];
+    if (start) { queue.push(start); parent.set(start, null); }
+    for (let i = 0; i < queue.length; i++) {
+      for (const next of queue[i].next) {
+        if (!incoming.has(next.step)) incoming.set(next.step, new Set());
+        incoming.get(next.step).add(queue[i].step);
+        if (!parent.has(next)) { parent.set(next, queue[i]); queue.push(next); }
+      }
+    }
+    function pathTo(a, s) {
+      const path = [];
+      for (let n = at[a]?.[s]; n; n = parent.get(n)) path.push([n.a, n.s]);
+      return path.reverse();
+    }
+    return { pathTo, incoming, successors: (a, s) => at[a][s].next };
+  }
+
+  function collect(acts, path) {
+    return path.reduce((active, [a, s]) => apply(active, acts[a]?.steps?.[s], a, s), []);
+  }
+  function resolvePreview(acts, a, s) {
+    return collect(acts, graph(acts).pathTo(a, s));
+  }
+  const api = { apply, buildStoryTreeLinks, graph, collect, resolvePreview };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else globalThis.StoryAccessories = api;
+})();
+
+
+/** 立绘「移动到左/右/中」触发后的站场布局持久化（与 app.js 预览动画公式一致）。 */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  root.PortraitMoveStage = api;
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  const REF_W = 1920;
+  const PORTRAIT_POS_OFFSET_X = 668;
+  const PORTRAIT_POS_SCALE = 0.695151;
+  const MOVE_LEFT = 6;
+  const MOVE_RIGHT = 7;
+  const MOVE_CENTER = 10;
+
+  function isMoveTrigger(trigger) {
+    const t = Number(trigger) || 0;
+    return t === MOVE_LEFT || t === MOVE_RIGHT || t === MOVE_CENTER;
+  }
+
+  function stageSpeech(step) {
+    return !!(step?.speakerGuid || step?.text || step?.displayText);
+  }
+
+  function portraitCenterXFromStageState(state, characterGuid, settings, stage, skins) {
+    const side = Number(state?.side) || 0;
+    const sign = side === 2 ? -1 : side === 4 ? 1 : 0;
+    const skin = skins?.get?.(characterGuid);
+    const illX = Number(skin?.illustrationOffset?.x || 0);
+    const scale = stage?.portraitScale ?? 1;
+    const sideOffset = settings?.sideOffsetFromCenter ?? 668;
+    return (
+      (stage?.centerX ?? REF_W / 2)
+      + sign * sideOffset
+      + (illX + (Number(state?.offsetX) || 0)) * scale
+    );
+  }
+
+  function portraitTargetCenterXForMove(state, characterGuid, trigger, settings, stage, skins) {
+    const t = Number(trigger) || 0;
+    if (t === MOVE_CENTER) return REF_W / 2;
+    const fromCenter =
+      settings?.portraitMoveToSideOffsetFromCenter ?? settings?.sideOffsetFromCenter ?? 668;
+    const centerBase = PORTRAIT_POS_OFFSET_X / PORTRAIT_POS_SCALE;
+    const leftBase = (PORTRAIT_POS_OFFSET_X - fromCenter) / PORTRAIT_POS_SCALE;
+    const rightBase = (PORTRAIT_POS_OFFSET_X + fromCenter) / PORTRAIT_POS_SCALE;
+    const currentCenterX = portraitCenterXFromStageState(
+      state,
+      characterGuid,
+      settings,
+      stage,
+      skins,
+    );
+    const currentLocalX =
+      (currentCenterX - REF_W / 2 + PORTRAIT_POS_OFFSET_X) / PORTRAIT_POS_SCALE;
+    let currentSideBase = centerBase;
+    let minDist = Infinity;
+    for (const base of [centerBase, leftBase, rightBase]) {
+      const d = Math.abs(currentLocalX - base);
+      if (d < minDist) {
+        minDist = d;
+        currentSideBase = base;
+      }
+    }
+    const targetSideBase = t === MOVE_LEFT ? leftBase : rightBase;
+    const targetLocalX = currentLocalX - currentSideBase + targetSideBase;
+    return REF_W / 2 - PORTRAIT_POS_OFFSET_X + targetLocalX * PORTRAIT_POS_SCALE;
+  }
+
+  function centerXToStageState(state, targetCenterX, trigger, characterGuid, settings, stage, skins) {
+    const t = Number(trigger) || 0;
+    const side = t === MOVE_LEFT ? 2 : t === MOVE_RIGHT ? 4 : 0;
+    const skin = skins?.get?.(characterGuid);
+    const illX = Number(skin?.illustrationOffset?.x || 0);
+    const scale = stage?.portraitScale ?? 1;
+    const sign = side === 2 ? -1 : side === 4 ? 1 : 0;
+    const sideOffset = settings?.sideOffsetFromCenter ?? 668;
+    const baseCenter = stage?.centerX ?? REF_W / 2;
+    state.side = side;
+    state.offsetX = (targetCenterX - baseCenter - sign * sideOffset) / scale - illX;
+  }
+
+  function applyMoveTriggerToState(state, trigger, characterGuid, settings, stage, skins) {
+    if (!state || state.visible === false || !isMoveTrigger(trigger)) return;
+    const targetCenterX = portraitTargetCenterXForMove(
+      state,
+      characterGuid,
+      trigger,
+      settings,
+      stage,
+      skins,
+    );
+    centerXToStageState(state, targetCenterX, trigger, characterGuid, settings, stage, skins);
+  }
+
+  function applyMoveTriggersFromStep(step, map, settings, stage, skins) {
+    if (!stageSpeech(step) || !map) return;
+    if (step.portraitOps?.length) {
+      for (const op of step.portraitOps) {
+        if (!op?.characterGuid || op.visible === false) continue;
+        const trigger = op.portraitTrigger;
+        if (!isMoveTrigger(trigger)) continue;
+        const state = map.get(op.characterGuid);
+        if (state) applyMoveTriggerToState(state, trigger, op.characterGuid, settings, stage, skins);
+      }
+    }
+    const stepTrigger = step.portraitTrigger;
+    if (!isMoveTrigger(stepTrigger)) return;
+    const speaker = step.speakerGuid;
+    if (!speaker) {
+      for (const [guid, state] of map) {
+        applyMoveTriggerToState(state, stepTrigger, guid, settings, stage, skins);
+      }
+      return;
+    }
+    const state = map.get(speaker);
+    if (state) applyMoveTriggerToState(state, stepTrigger, speaker, settings, stage, skins);
+  }
+
+  return {
+    MOVE_LEFT,
+    MOVE_RIGHT,
+    MOVE_CENTER,
+    isMoveTrigger,
+    stageSpeech,
+    portraitCenterXFromStageState,
+    portraitTargetCenterXForMove,
+    applyMoveTriggerToState,
+    applyMoveTriggersFromStep,
+  };
+});
+(() => {
+
+  const DEFAULT_WEIGHT = 1 / 3;
+  const WeightedMode = { None: 0, In: 1, Out: 2, Both: 3 };
+
+  function sortKeys(curve) {
+    if (!curve?.keys) return [];
+    return [...curve.keys].sort((a, b) => a.time - b.time);
+  }
+
+  function clamp01(v) {
+    return Math.max(0, Math.min(1, v));
+  }
+
+  function formatInspectorDecimal(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "0.00";
+    return n.toFixed(2);
+  }
+
+  function ensureKeyframe(k) {
+    if (!k) return;
+    if (k.inTangent == null || !Number.isFinite(k.inTangent)) k.inTangent = 0;
+    if (k.outTangent == null || !Number.isFinite(k.outTangent)) k.outTangent = 0;
+    if (k.weightedMode == null || !Number.isFinite(k.weightedMode)) k.weightedMode = WeightedMode.None;
+    if (k.inWeight == null || !Number.isFinite(k.inWeight)) k.inWeight = DEFAULT_WEIGHT;
+    else if (k.inWeight < 0) k.inWeight = 0;
+    if (k.outWeight == null || !Number.isFinite(k.outWeight)) k.outWeight = DEFAULT_WEIGHT;
+    else if (k.outWeight < 0) k.outWeight = 0;
+  }
+
+  function normalizeCurve(curve) {
+    if (!curve) return { keys: [] };
+    curve.keys = sortKeys(curve);
+    curve.keys.forEach(ensureKeyframe);
+    return curve;
+  }
+
+  function isWeightedOut(k) {
+    const m = k.weightedMode ?? WeightedMode.None;
+    return m === WeightedMode.Out || m === WeightedMode.Both;
+  }
+
+  function isWeightedIn(k) {
+    const m = k.weightedMode ?? WeightedMode.None;
+    return m === WeightedMode.In || m === WeightedMode.Both;
+  }
+
+  function sanitizeWeight(w) {
+    const n = Number(w);
+    if (!Number.isFinite(n) || n < 0) return DEFAULT_WEIGHT;
+    return n;
+  }
+
+  /** 与 Unity 一致：拖动切线手柄时自动启用对应侧的加权模式 */
+  function enableWeightedOut(k) {
+    ensureKeyframe(k);
+    const m = k.weightedMode ?? WeightedMode.None;
+    if (m === WeightedMode.None) k.weightedMode = WeightedMode.Out;
+    else if (m === WeightedMode.In) k.weightedMode = WeightedMode.Both;
+  }
+
+  function enableWeightedIn(k) {
+    ensureKeyframe(k);
+    const m = k.weightedMode ?? WeightedMode.None;
+    if (m === WeightedMode.None) k.weightedMode = WeightedMode.In;
+    else if (m === WeightedMode.Out) k.weightedMode = WeightedMode.Both;
+  }
+
+  function isConstantOut(k) {
+    return k.outTangent > 1e9 || k.outTangent === Infinity;
+  }
+
+  function isConstantIn(k) {
+    return k.inTangent > 1e9 || k.inTangent === Infinity;
+  }
+
+  function cubicBezier(p0, p1, p2, p3, t) {
+    const u = 1 - t;
+    return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+  }
+
+  function segmentUsesWeightedBezier(lhs, rhs) {
+    return isWeightedOut(lhs) || isWeightedIn(rhs);
+  }
+
+  function segmentOutLength(lhs, rhs) {
+    const dt = rhs.time - lhs.time;
+    return dt * (isWeightedOut(lhs) ? sanitizeWeight(lhs.outWeight) : DEFAULT_WEIGHT);
+  }
+
+  function segmentInLength(lhs, rhs) {
+    const dt = rhs.time - lhs.time;
+    return dt * (isWeightedIn(rhs) ? sanitizeWeight(rhs.inWeight) : DEFAULT_WEIGHT);
+  }
+
+  /** 与 Unity AnimationCurve 段内 Hermite 一致（两端均为 WeightedMode.None） */
+  function hermiteSegment(time, lhs, rhs) {
+    const t0 = lhs.time;
+    const t1 = rhs.time;
+    const dt = t1 - t0;
+    if (Math.abs(dt) < 1e-8) return rhs.value;
+    if (time <= t0) return lhs.value;
+    if (time >= t1) return rhs.value;
+    const u = (time - t0) / dt;
+    const u2 = u * u;
+    const u3 = u2 * u;
+    return (
+      (2 * u3 - 3 * u2 + 1) * lhs.value +
+      (u3 - 2 * u2 + u) * dt * lhs.outTangent +
+      (-2 * u3 + 3 * u2) * rhs.value +
+      (u3 - u2) * dt * rhs.inTangent
+    );
+  }
+
+  function solveBezierUForTime(x0, x1, x2, x3, time) {
+    if (time <= x0) return 0;
+    if (time >= x3) return 1;
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) * 0.5;
+      const x = cubicBezier(x0, x1, x2, x3, mid);
+      if (x < time) lo = mid;
+      else hi = mid;
+    }
+    return (lo + hi) * 0.5;
+  }
+
+  function weightedBezierSegment(time, lhs, rhs) {
+    const x0 = lhs.time;
+    const x3 = rhs.time;
+    const dt = x3 - x0;
+    if (Math.abs(dt) < 1e-8) return rhs.value;
+    if (time <= x0) return lhs.value;
+    if (time >= x3) return rhs.value;
+
+    const outLen = segmentOutLength(lhs, rhs);
+    const inLen = segmentInLength(lhs, rhs);
+    const x1 = x0 + outLen;
+    const y1 = lhs.value + outLen * lhs.outTangent;
+    const x2 = x3 - inLen;
+    const y2 = rhs.value - inLen * rhs.inTangent;
+
+    const u = solveBezierUForTime(x0, x1, x2, x3, time);
+    return cubicBezier(lhs.value, y1, y2, rhs.value, u);
+  }
+
+  function interpolateSegment(lhs, rhs, time) {
+    ensureKeyframe(lhs);
+    ensureKeyframe(rhs);
+    if (isConstantOut(lhs)) return lhs.value;
+    if (!segmentUsesWeightedBezier(lhs, rhs)) {
+      return hermiteSegment(time, lhs, rhs);
+    }
+    return weightedBezierSegment(time, lhs, rhs);
+  }
+
+  function evaluate(curve, time, fallback = 0) {
+    const keys = sortKeys(curve);
+    if (keys.length === 0) return fallback;
+    if (keys.length === 1) return keys[0].value;
+    ensureKeyframe(keys[0]);
+    if (time <= keys[0].time) return keys[0].value;
+    if (time >= keys[keys.length - 1].time) return keys[keys.length - 1].value;
+    for (let i = 0; i < keys.length - 1; i++) {
+      const a = keys[i];
+      const b = keys[i + 1];
+      if (time >= a.time && time <= b.time) {
+        return interpolateSegment(a, b, time);
+      }
+    }
+    return keys[keys.length - 1].value;
+  }
+
+window.StoryAnimCurve = { evaluate }; })();
+function frameKey(act, replay, build) {
+    return JSON.stringify([...build(act, replay.at(-1), replay)]);
+  }
+function startSite({ doc, catalog, media, lang, portraitTops }) {
+    
+  const REF_W = 1920;
+  const REF_H = 1080;
+
+  const $ = (sel) => document.querySelector(sel);
+
+
+  const mediaCache = new Map();
+
+
+  let stageRenderSerial = 0;
+  /** 当前舞台最近一次完整预览帧，用于视觉设置里改气泡布局时不必重打 preview API */
+  let lastStagePreview = null;
+
+  const { buildStoryTreeLinks } = StoryAccessories;
+
+  function actStoryLinks(act) {
+    return buildStoryTreeLinks(act?.steps || [], act?.looseChoices || []);
+  }
+  let graphDoc, graphGeneration, graphCache;
+  function storyGraph() {
+    if (graphDoc !== doc || graphGeneration !== editGeneration || !graphCache) {
+      graphCache = StoryAccessories.graph(doc?.acts || []);
+      graphDoc = doc;
+      graphGeneration = editGeneration;
+    }
+    return graphCache;
+  }
+
+  function enrichReplayForLooseBranchPortraits(act, stepIndex, replay) {
+    const steps = act?.steps || [];
+    const looseList = act?.looseChoices || [];
+    if (!replay?.length || stepIndex < 0) return replay;
+    const links = actStoryLinks(act);
+    for (const loose of looseList) {
+      const tid = (loose?.targetStepId || "").trim();
+      if (!tid) continue;
+      let cur = steps.findIndex((st) => (st?.id || "").trim() === tid);
+      if (cur < 0) continue;
+      let onBranch = false;
+      const guard = new Set();
+      while (cur >= 0 && !guard.has(cur)) {
+        guard.add(cur);
+        if (cur === stepIndex) {
+          onBranch = true;
+          break;
+        }
+        cur = links.nextChild[cur];
+      }
+      if (!onBranch) continue;
+      const anchorId = (loose?.rootBeforeStepId || "").trim();
+      const gateIdx = anchorId ? steps.findIndex((st) => (st?.id || "").trim() === anchorId) : -1;
+      if (gateIdx < 0 || replay.includes(gateIdx)) return replay;
+      const out = [...replay];
+      const at = out.indexOf(stepIndex);
+      if (at < 0) {
+        out.push(gateIdx);
+        if (!out.includes(stepIndex)) out.push(stepIndex);
+      } else {
+        out.splice(at, 0, gateIdx);
+      }
+      return out;
+    }
+    return replay;
+  }
+
+  function canonicalVisit(a, s) {
+    const path = storyGraph().pathTo(a, s);
+    let first = path.length;
+    while (first > 0 && path[first - 1][0] === a) first--;
+    const act = doc?.acts?.[a];
+    let replay = path.slice(first).map(([, index]) => index);
+    replay = enrichReplayForLooseBranchPortraits(act, s, replay);
+    return {
+      a,
+      s,
+      before: StoryAccessories.collect(doc.acts, path.slice(0, -1)),
+      replay,
+    };
+  }
+
+  function previewVisit(a, s) {
+    const live = playback?.visit;
+    return live?.a === a && live.s === s ? live : canonicalVisit(a, s);
+  }
+
+  /** 从孤立选项门跳入衍生句时，回放里补上锚点句的 portraitOps（门本身未播放） */
+  function visitWithLooseBranchPortraits(visit, actIndex, stepIndex) {
+    if (!visit || visit.a !== actIndex || visit.s !== stepIndex || !playback) return visit;
+    const gate = playback.pendingPortraitGateStepIndex ?? -1;
+    if (gate < 0) return visit;
+    playback.pendingPortraitGateStepIndex = -1;
+    const rep = [...(visit.replay || [])];
+    if (rep.includes(gate)) return visit;
+    const merged = rep[rep.length - 1] === stepIndex ? rep.slice(0, -1) : [...rep];
+    merged.push(gate);
+    if (merged[merged.length - 1] !== stepIndex) merged.push(stepIndex);
+    return { ...visit, replay: merged };
+  }
+
+
+  function ensureLooseChoices(act) {
+    if (!act.looseChoices) act.looseChoices = [];
+    return act.looseChoices;
+  }
+
+  function ensureEndLooseTailIds(act) {
+    if (!act.endLooseTailStepIds) act.endLooseTailStepIds = [];
+    return act.endLooseTailStepIds;
+  }
+
+  function endLooseTailIdSet(act) {
+    return new Set(ensureEndLooseTailIds(act).map((id) => (id || "").trim()).filter(Boolean));
+  }
+
+
+  function isEndLooseTailStepIndex(act, stepIndex) {
+    const id = (act?.steps?.[stepIndex]?.id || "").trim();
+    return !!id && endLooseTailIdSet(act).has(id);
+  }
+
+
+
+  function actEndLoosePlaybackGateSatisfied(actIndex) {
+    if (!playback) return false;
+    playback.shownLooseGates ||= new Set();
+    return playback.shownLooseGates.has(looseEndGateStorageKey(actIndex));
+  }
+
+  /** 未过幕末门之前，尾句与幕末孤立衍生链不得被主链顺序播放抢先 */
+  function isStepHeldForActEndLooseGate(act, actIndex, stepIndex) {
+    if (!looseChoicesAtActEnd(act).length) return false;
+    if (actEndLoosePlaybackGateSatisfied(actIndex)) return false;
+    const id = (act.steps?.[stepIndex]?.id || "").trim();
+    if (id && endLooseTailIdSet(act).has(id)) return true;
+    const looseIdx = getLooseBranchForStep(act, stepIndex);
+    if (looseIdx >= 0 && looseChoiceAtActEnd(act.looseChoices[looseIdx])) return true;
+    return false;
+  }
+
+  async function offerActEndLooseGateIfNeeded() {
+    if (!playback) return false;
+    const act = doc.acts[playback.actIndex];
+    if (!act || actEndLoosePlaybackGateSatisfied(playback.actIndex)) return false;
+    if (!looseChoicesAtActEnd(act).length) return false;
+    return showPlaybackLooseChoices({ stepIndex: -1, atEnd: true });
+  }
+
+
+  function looseChoicesBeforeStepIndex(act, stepIndex) {
+    const steps = act?.steps || [];
+    const stepId = (steps[stepIndex]?.id || "").trim();
+    if (!stepId) return [];
+    const out = [];
+    for (let i = 0; i < (act.looseChoices?.length ?? 0); i++) {
+      if ((act.looseChoices[i]?.rootBeforeStepId || "").trim() === stepId) out.push({ looseIndex: i, choice: act.looseChoices[i] });
+    }
+    return out;
+  }
+
+  function looseChoicesAtActEnd(act) {
+    const out = [];
+    for (let i = 0; i < (act.looseChoices?.length ?? 0); i++) {
+      if (!(act.looseChoices[i]?.rootBeforeStepId || "").trim()) out.push({ looseIndex: i, choice: act.looseChoices[i] });
+    }
+    return out;
+  }
+
+  function stepIndexAnchoringLooseChoice(act, looseIndex) {
+    const loose = act?.looseChoices?.[looseIndex];
+    if (!loose) return 0;
+    const anchorId = (loose.rootBeforeStepId || "").trim();
+    if (!anchorId) return Math.max(0, (act.steps?.length ?? 1) - 1);
+    const idx = (act.steps || []).findIndex((s) => s.id === anchorId);
+    return idx >= 0 ? idx : 0;
+  }
+
+  function expectedNextStepIndexAfterPlay(act, lastIndex) {
+    const steps = act?.steps || [];
+    if (lastIndex < 0 || lastIndex >= steps.length) return 0;
+    const nextId = (steps[lastIndex]?.nextStepId || "").trim();
+    if (nextId) {
+      const byId = steps.findIndex((s) => (s?.id || "").trim() === nextId);
+      if (byId >= 0) return byId;
+    }
+    const links = actStoryLinks(act);
+    let next = lastIndex + 1;
+    while (next < steps.length && links.nested[next]) next++;
+    return next;
+  }
+
+  function isPlaybackWaitingLooseGate() {
+    return !!(
+      playback?.waitingChoice &&
+      (playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd)
+    );
+  }
+
+  /** 首次抵达锚点句前弹出门；已展示过或刚播完该句本身则不再拦截 */
+  function shouldOfferLooseGateBefore(act, stepIndex) {
+    if (!looseChoicesBeforeStepIndex(act, stepIndex).length) return false;
+    const last = playback?.lastPlayedStepIndex ?? -1;
+    if (last === stepIndex) return false;
+    return true;
+  }
+
+  function previewStepIndexBeforeLooseGate(act, gateStepIndex) {
+    const last = playback?.lastPlayedStepIndex ?? -1;
+    if (last >= 0 && last < (act?.steps?.length ?? 0)) return last;
+    const gate = gateStepIndex ?? 0;
+    if (gate > 0) {
+      const links = actStoryLinks(act);
+      let prev = gate - 1;
+      while (prev >= 0 && links.nested[prev]) prev--;
+      if (prev >= 0) return prev;
+    }
+    return 0;
+  }
+
+  /** 幕末孤立门展示时应用哪句的舞台预览（不用 endLooseTail 尾句，避免先露出感谢台词） */
+  function actEndLooseGatePreviewStepIndex(act) {
+    const steps = act?.steps || [];
+    if (!steps.length) return 0;
+    const links = actStoryLinks(act);
+    const tail = endLooseTailIdSet(act);
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const id = (steps[i]?.id || "").trim();
+      if (tail.has(id)) continue;
+      if (!links.nested[i]) return i;
+    }
+    const lastPlayed = playback?.lastPlayedStepIndex ?? -1;
+    return lastPlayed >= 0 ? lastPlayed : 0;
+  }
+
+  function looseGateStagePreviewStepIndex(act, gateStepIndex, atEnd) {
+    if (atEnd) {
+      const last = playback?.lastPlayedStepIndex ?? -1;
+      const steps = act?.steps || [];
+      if (
+        last >= 0 &&
+        last < steps.length &&
+        !endLooseTailIdSet(act).has((steps[last]?.id || "").trim())
+      ) {
+        return last;
+      }
+      return actEndLooseGatePreviewStepIndex(act);
+    }
+    return previewStepIndexBeforeLooseGate(act, gateStepIndex);
+  }
+
+  function firstEndLooseTailStepId(act) {
+    for (const id of ensureEndLooseTailIds(act)) {
+      const trimmed = (id || "").trim();
+      if (trimmed) return trimmed;
+    }
+    return "";
+  }
+
+  function resolveLooseChoicePlaybackTarget(act, looseIndex, targetStepId) {
+    const tid = (targetStepId || "").trim();
+    if (tid) return tid;
+    const loose = act?.looseChoices?.[looseIndex];
+    if (!loose) return "";
+    if (looseChoiceAtActEnd(loose)) return firstEndLooseTailStepId(act);
+    return "";
+  }
+
+  /** 句上选项 target 为空时，用 rootBeforeStepId 接到锚点句（与编辑器挂门语义一致） */
+  function resolveStepChoicePlaybackTarget(act, _stepIndex, choice) {
+    const tid = (choice?.targetStepId || "").trim();
+    if (tid) return tid;
+    return (choice?.rootBeforeStepId || "").trim();
+  }
+
+  function finishPlaybackStepChoicePick(choice) {
+    if (!playback) return;
+    const act = doc.acts?.[playback.actIndex];
+    const anchorId = (choice?.rootBeforeStepId || "").trim();
+    if (anchorId && act?.steps?.length) {
+      const gateIdx = act.steps.findIndex((s) => (s?.id || "").trim() === anchorId);
+      if (gateIdx >= 0) playback.pendingPortraitGateStepIndex = gateIdx;
+    }
+    playback.waitingChoice = false;
+    const resolved = act ? resolveStepChoicePlaybackTarget(act, playback.stepIndex, choice) : "";
+    if (resolved) jumpPlaybackOrNext(resolved, { fromLooseChoice: !!anchorId });
+    else void advancePlaybackLinear();
+  }
+
+  function looseGatePreviewVisit(act, previewStepIdx) {
+    const ai = doc.acts.indexOf(act);
+    if (ai < 0) return canonicalVisit(0, previewStepIdx);
+    const live = playback?.visit;
+    if (live?.a === ai && live.s === previewStepIdx) return live;
+    return canonicalVisit(ai, previewStepIdx);
+  }
+
+  /** 播放中展示孤立选项门时，保留门前已在舞台上的立绘。 */
+  function previewKeepingLooseGatePortraits(preview, previewStepIdx) {
+    const onStage = lastStagePreview?.portraits;
+    if (!preview || !playback || !onStage?.length) return preview;
+    const last = playback.lastPlayedStepIndex ?? -1;
+    if (last >= 0 && last !== previewStepIdx) return preview;
+    return { ...preview, portraits: onStage };
+  }
+
+  function looseGateStorageKey(actIndex, stepIndex) {
+    return `${actIndex}:before:${stepIndex}`;
+  }
+
+  function looseEndGateStorageKey(actIndex) {
+    return `${actIndex}:end`;
+  }
+
+  function choiceLayoutFromVisualSettings(settings, count, highlightIndex = -1) {
+    const vs = settings || catalog?.dialogVisualSettings || defaultVisualSettingsDraft();
+    const h = vs.choiceButtonHeight ?? 56;
+    const gap = vs.choiceSpacing ?? 12;
+    const min = vs.choiceAreaAnchorMin || { x: 0.18, y: 0.32 };
+    const max = vs.choiceAreaAnchorMax || { x: 0.82, y: 0.62 };
+    const w = vs.choiceButtonWidth || (max.x - min.x) * 1920;
+    const centerX = (min.x + max.x) * 960;
+    const centerY = (1 - (min.y + max.y) / 2) * 1080;
+    return Array.from({ length: count }, (_, i) => ({
+      index: i,
+      text: "",
+      highlighted: i === highlightIndex,
+      left: centerX - w / 2,
+      top: centerY - (count * h + Math.max(0, count - 1) * gap) / 2 + i * (h + gap),
+      width: w,
+      height: h,
+      fontSize: vs.choiceFontSize ?? 22,
+    }));
+  }
+
+  function buildLooseChoiceStagePayload(act, entries, highlightLooseIndex = -1, lang) {
+    lang ||= previewLanguage();
+    const layout = choiceLayoutFromVisualSettings(catalog?.dialogVisualSettings, entries.length, -1);
+    const models = entries.map((e, i) => {
+      const text =
+        resolveLanguage(e.choice?.values, lang) ||
+        e.choice?.text ||
+        e.choice?.displayText ||
+        `选项 ${i + 1}`;
+      layout[i].text = text;
+      layout[i].highlighted = highlightLooseIndex >= 0 && e.looseIndex === highlightLooseIndex;
+      return {
+        looseIndex: e.looseIndex,
+        targetStepId: e.choice?.targetStepId || "",
+        text,
+      };
+    });
+    return { layout, models };
+  }
+
+
+  function looseChoiceAtActEnd(choice) {
+    return !(choice?.rootBeforeStepId || "").trim();
+  }
+
+
+  function getLooseBranchForStep(act, stepIndex) {
+    const steps = act?.steps || [];
+    const id = (steps[stepIndex]?.id || "").trim();
+    if (!id) return -1;
+    for (let li = 0; li < (act.looseChoices?.length ?? 0); li++) {
+      let cur = (act.looseChoices[li]?.targetStepId || "").trim();
+      const guard = new Set();
+      while (cur && !guard.has(cur)) {
+        guard.add(cur);
+        if (cur === id) return li;
+        const idx = steps.findIndex((s) => (s?.id || "").trim() === cur);
+        if (idx < 0) break;
+        cur = (steps[idx]?.nextStepId || "").trim();
+      }
+    }
+    return -1;
+  }
+
+
+  let playback = null;
+  let playbackStepSerial = 0;
+  let playbackCtrlModifier = false;
+  let playbackCtrlSkipRaf = null;
+  let playbackCtrlSkipTimer = 0;
+  let playbackCtrlSkipLastTs = 0;
+  let playbackCtrlSkipModifierBound = false;
+  const dialogTyping = {
+    timer: null,
+    soundTimer: null,
+    isTyping: false,
+    fullText: "",
+    speakerGuid: "",
+  };
+  const stageBgm = () => $("#stageBgm");
+
+
+  function mediaKey(guid, fileId, version) {
+    if (!guid) return "";
+    const rev = version ? `:${version}` : "";
+    return `${guid}:${fileId || 0}${rev}`;
+  }
+
+
+  function emotionBubbleTextureRevision(item) {
+    return item?.textureVersion || 0;
+  }
+
+  function portraitAccessoryItem(entry) {
+    return catalog?.portraitAccessories?.find(item => item.id === entry?.accessoryId);
+  }
+
+  /** 同一 URL 只拉一次图并在离屏 Image 上 decode，供预加载与舞台复用 */
+  function loadMediaImage(guid, fileId, version) {
+    const key = mediaKey(guid, fileId, version);
+    if (!key) return Promise.reject(new Error("empty media key"));
+    const hit = mediaCache.get(key);
+    if (hit) return hit.promise;
+
+    const url = mediaUrlStable(guid, fileId, version);
+    let settle;
+    const promise = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    mediaCache.set(key, { url, promise });
+
+    const im = new Image();
+    im.decoding = "async";
+    im.onload = () => {
+      const entry = mediaCache.get(key);
+      const markDecoded = () => {
+        if (entry) entry.decoded = true;
+      };
+      const done = () => {
+        markDecoded();
+        settle.resolve(im);
+      };
+      if (typeof im.decode === "function") {
+        im.decode().then(done).catch(done);
+      } else {
+        done();
+      }
+    };
+    im.onerror = () => {
+      mediaCache.delete(key);
+      settle.reject(new Error(`media load failed: ${key}`));
+    };
+    im.src = url;
+    return promise;
+  }
+
+  function preloadMedia(guid, fileId, version) {
+    loadMediaImage(guid, fileId, version).catch(() => {});
+  }
+
+
+  function warmPreviewMedia(preview) {
+    if (!preview) return;
+    preloadMedia(preview.backgroundGuid, preview.backgroundFileId);
+    if (preview.emotionBubble) {
+      const bubbleItem = emotionBubbleItem(preview);
+      preloadMedia(
+        bubbleItem?.textureGuid,
+        0,
+        emotionBubbleTextureRevision(bubbleItem),
+      );
+    }
+    for (const p of preview.portraits || []) preloadMedia(p.spriteGuid, p.spriteFileId);
+    for (const entry of preview.portraitAccessories || []) preloadMedia(portraitAccessoryItem(entry)?.textureGuid, 0);
+  }
+
+  /** 仅在资源变更时换 src；复用预加载缓存，舞台 img 解码完成后再提交，避免首帧卡顿 */
+  async function applyImageMedia(img, guid, fileId, version) {
+    const key = mediaKey(guid, fileId, version);
+    if (img.dataset.mediaKey === key && !img.dataset.pendingKey) return;
+    if (!key) {
+      img.dataset.mediaKey = "";
+      delete img.dataset.pendingKey;
+      img.removeAttribute("src");
+      return;
+    }
+
+    const pending = key;
+    img.dataset.pendingKey = pending;
+    try {
+      await loadMediaImage(guid, fileId, version);
+      if (img.dataset.pendingKey !== pending) return;
+      const url = mediaUrlStable(guid, fileId, version);
+      const cached = mediaCache.get(key);
+      if (img.getAttribute("src") !== url) img.src = url;
+      const skipDecode = cached?.decoded && img.complete;
+      if (!skipDecode && typeof img.decode === "function") {
+        try {
+          await img.decode();
+        } catch {
+          /* 解码失败时仍显示，避免卡住 */
+        }
+      }
+      if (img.dataset.pendingKey !== pending) return;
+      img.dataset.mediaKey = key;
+      delete img.dataset.pendingKey;
+    } catch {
+      if (img.dataset.pendingKey === pending) delete img.dataset.pendingKey;
+    }
+  }
+
+
+  function currentStageDialogText() {
+    const textEl = $("#stageText");
+    if (dialogTyping.isTyping) return textEl?.textContent || "";
+    const stored = dialogTyping.fullText;
+    if (stored != null && stored !== "") return stored;
+    return textEl?.textContent || "";
+  }
+
+  function emotionBubbleLayout() {
+    const src = dialogVisualCatalog();
+    return {
+      size: src.emotionBubbleSize > 0 ? src.emotionBubbleSize : 96,
+      offsetX: Number.isFinite(src.emotionBubbleOffsetX) ? src.emotionBubbleOffsetX : 96,
+      offsetY: Number.isFinite(src.emotionBubbleOffsetY) ? src.emotionBubbleOffsetY : 54,
+    };
+  }
+
+  function emotionBubbleSizeScale(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 1;
+  }
+
+  function emotionBubbleLayoutForItem(item) {
+    const global = emotionBubbleLayout();
+    if (!item?.value) return global;
+    const scale = emotionBubbleSizeScale(item.size);
+    return {
+      size: global.size * scale,
+      offsetX: item.offsetX >= 0 ? item.offsetX : global.offsetX,
+      offsetY: item.offsetY >= 0 ? item.offsetY : global.offsetY,
+    };
+  }
+
+  function portraitBrightnessFilter(p) {
+    const r = p.colorR ?? 1;
+    const g = p.colorG ?? 1;
+    const b = p.colorB ?? 1;
+    const avg = (r + g + b) / 3;
+    if (avg >= 0.98) return "none";
+    return `brightness(${avg.toFixed(3)})`;
+  }
+
+  /** 预览列表按绘制顺序重排（非说话者在前），须按角色槽位复用 DOM，不能用数组下标对应 children[i] */
+  function portraitSlotKey(p) {
+    return p.characterGuid || mediaKey(p.spriteGuid, p.spriteFileId);
+  }
+
+  function stagePortraitSlot(key) {
+    return $("#stagePortraits").querySelector(`.stage-portrait[data-slot-key="${CSS.escape(key)}"]`);
+  }
+
+  // Unity 已把立绘缩放折入 width/height；Node 使用原图尺寸，在槽位上做等比缩放。
+  function portraitNativeScale(p) {
+    return !p.height && p.nativeScale > 0 ? p.nativeScale : 1;
+  }
+
+  const PORTRAIT_TRIGGER_SHAKE = 1;
+  const PORTRAIT_TRIGGER_BOW = 2;
+  const PORTRAIT_TRIGGER_ENTER = 3;
+  const PORTRAIT_TRIGGER_FADE_IN = 4;
+  const PORTRAIT_TRIGGER_LEAVE = 5;
+  const PORTRAIT_TRIGGER_MOVE_LEFT = 6;
+  const PORTRAIT_TRIGGER_MOVE_RIGHT = 7;
+  const PORTRAIT_TRIGGER_APPROACH = 8;
+  const PORTRAIT_TRIGGER_MOVE_CENTER = 10;
+  const PORTRAIT_TRIGGER_EMERGE = 9;
+  const PORTRAIT_TRIGGER_BACKGROUND_SHAKE = 11;
+  const STAGE_BG_SHAKE_KEY = "__stageBg__";
+  const STAGE_DIALOG_BOTTOM_HEIGHT = 268.1654;
+  const PORTRAIT_POS_OFFSET_X = 668;
+  const PORTRAIT_POS_SCALE = 0.695151;
+  const portraitAnimRafs = new Map();
+  /** 初次登场黑色淡入（brightness）；与位移动画分轨，避免被触发效果 cancel。 */
+  const portraitFadeRafs = new Map();
+  let portraitTriggerChainTimer = null;
+
+  function clearPortraitTriggerChain() {
+    if (portraitTriggerChainTimer != null) {
+      clearTimeout(portraitTriggerChainTimer);
+      portraitTriggerChainTimer = null;
+    }
+    stopPortraitAnim(STAGE_BG_SHAKE_KEY);
+    resetStageBackgroundTransform();
+  }
+
+  function resetStageBackgroundTransform() {
+    const bg = $("#stageBg");
+    if (bg) bg.style.transform = "";
+  }
+
+  function basePortraitTransform(flipX) {
+    return `translate(-50%, 0) ${flipX ? "scaleX(-1) " : ""}scale(var(--portrait-scale, 1))`;
+  }
+
+  function stopPortraitAnim(slotKey) {
+    const id = portraitAnimRafs.get(slotKey);
+    if (id == null) return;
+    cancelAnimationFrame(id);
+    portraitAnimRafs.delete(slotKey);
+  }
+
+  function stopPortraitFadeAnim(slotKey) {
+    const id = portraitFadeRafs.get(slotKey);
+    if (id == null) return;
+    cancelAnimationFrame(id);
+    portraitFadeRafs.delete(slotKey);
+  }
+
+  function stopAllPortraitAnims(slotKey) {
+    stopPortraitAnim(slotKey);
+    stopPortraitFadeAnim(slotKey);
+  }
+
+  // 旧演出函数中的 img 现指整个 .stage-portrait 槽位：滤镜、位移和离屏隐藏都要作用于子饰品。
+  // 仅取原图尺寸、采样透明像素和加载媒体时访问槽位里的第一张图。
+  function portraitTransformWithOffset(img, dx, dy) {
+    const base = basePortraitTransform(img.dataset.flipX === "1");
+    if (!dx && !dy) return base;
+    return `translate(${dx}px, ${dy}px) ${base}`;
+  }
+
+  /** 1920 舞台坐标下立绘水平锚点（centerX）的画面正中。 */
+  function portraitTargetScreenCenterX() {
+    return REF_W / 2;
+  }
+
+  /** 三列布局左/右基准在 PortraitParent 本地的 X（与 PortraitOp.GetSideBase 一致）。 */
+  function portraitTargetCenterXForSide(p, side) {
+    const vis = dialogVisualCatalog();
+    const fromCenter = vis.portraitMoveToSideOffsetFromCenter ?? vis.sideOffsetFromCenter ?? 668;
+    const centerBase = PORTRAIT_POS_OFFSET_X / PORTRAIT_POS_SCALE;
+    const leftBase = (PORTRAIT_POS_OFFSET_X - fromCenter) / PORTRAIT_POS_SCALE;
+    const rightBase = (PORTRAIT_POS_OFFSET_X + fromCenter) / PORTRAIT_POS_SCALE;
+    const currentLocalX =
+      ((p.centerX ?? REF_W / 2) - REF_W / 2 + PORTRAIT_POS_OFFSET_X) / PORTRAIT_POS_SCALE;
+    let currentSideBase = centerBase;
+    let minDist = Infinity;
+    for (const base of [centerBase, leftBase, rightBase]) {
+      const d = Math.abs(currentLocalX - base);
+      if (d < minDist) {
+        minDist = d;
+        currentSideBase = base;
+      }
+    }
+    const targetSideBase = side === "left" ? leftBase : rightBase;
+    const targetLocalX = currentLocalX - currentSideBase + targetSideBase;
+    return REF_W / 2 - PORTRAIT_POS_OFFSET_X + targetLocalX * PORTRAIT_POS_SCALE;
+  }
+
+  function syncEmotionBubbleLeftForPortrait(slotKey, centerX) {
+    const bubble = $("#stageEmotionBubble");
+    if (bubble?.dataset.slotKey !== slotKey || !bubble.style.left) return;
+    const slot = stagePortraitSlot(slotKey);
+    const fromX = slot ? parseFloat(slot.style.left) || 0 : 0;
+    const track = parseFloat(bubble.style.left) - fromX;
+    bubble.style.left = `${centerX + track}px`;
+  }
+
+  function snapMoveToSideOnPortraitImg(img, portrait, targetCenterX) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey) return;
+    stopPortraitAnim(slotKey);
+    img.style.left = `${targetCenterX}px`;
+    syncEmotionBubbleLeftForPortrait(slotKey, targetCenterX);
+  }
+
+  function playMoveToSideOnPortraitImg(img, portrait, targetCenterX, durationSec, animCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey) return;
+    if (!(durationSec > 0)) {
+      snapMoveToSideOnPortraitImg(img, portrait, targetCenterX);
+      return;
+    }
+    stopPortraitAnim(slotKey);
+    const fromX = parseFloat(img.style.left) || portrait.centerX || REF_W / 2;
+    const durationMs = durationSec * 1000;
+    const bubble = $("#stageEmotionBubble");
+    const bubbleTracks =
+      bubble?.dataset.slotKey === slotKey && bubble.style.left
+        ? parseFloat(bubble.style.left) - fromX
+        : null;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      const cx = fromX + (targetCenterX - fromX) * eased;
+      img.style.left = `${cx}px`;
+      if (bubbleTracks != null) bubble.style.left = `${cx + bubbleTracks}px`;
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else portraitAnimRafs.delete(slotKey);
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playLayoutMoveOnPortraitImg(
+    img,
+    fromCenterX,
+    fromBottomY,
+    toCenterX,
+    toBottomY,
+    durationSec,
+    animCurve,
+  ) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey) return;
+    if (!(durationSec > 0)) {
+      stopPortraitAnim(slotKey);
+      img.style.left = `${toCenterX}px`;
+      img.style.bottom = `${toBottomY}px`;
+      syncEmotionBubbleLeftForPortrait(slotKey, toCenterX);
+      return;
+    }
+    stopPortraitAnim(slotKey);
+    const durationMs = durationSec * 1000;
+    const bubble = $("#stageEmotionBubble");
+    const bubbleTracks =
+      bubble?.dataset.slotKey === slotKey && bubble.style.left
+        ? parseFloat(bubble.style.left) - fromCenterX
+        : null;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      const cx = fromCenterX + (toCenterX - fromCenterX) * eased;
+      const by = fromBottomY + (toBottomY - fromBottomY) * eased;
+      img.style.left = `${cx}px`;
+      img.style.bottom = `${by}px`;
+      if (bubbleTracks != null) bubble.style.left = `${cx + bubbleTracks}px`;
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else portraitAnimRafs.delete(slotKey);
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playImplicitPortraitLayoutEffects(
+    act,
+    stepIndex,
+    currPortraits,
+    prevPortraits,
+    opts = {},
+  ) {
+    const { allowLayoutMove = true } = opts;
+    const vis = dialogVisualCatalog();
+    const fadeDur = vis.portraitFadeInDuration ?? 0.4;
+    let fadeCurve = vis.portraitFadeInAnimCurve;
+    if (!fadeCurve?.keys?.length) fadeCurve = defaultPortraitFadeInAnimCurve();
+    const moveDur = vis.portraitMoveToSideDuration ?? vis.portraitEnterDuration ?? 0.45;
+    let moveCurve = vis.portraitMoveToSideAnimCurve;
+    if (!moveCurve?.keys?.length) moveCurve = vis.portraitEnterAnimCurve;
+    if (!moveCurve?.keys?.length) moveCurve = defaultPortraitEnterAnimCurve();
+
+    const replay = previewVisit(doc.acts.indexOf(act), stepIndex).replay;
+    const prevMap = buildStagePortraitStateMap(act, stepIndex, replay.slice(0, -1));
+    const currMap = buildStagePortraitStateMap(act, stepIndex, replay);
+    const prevDraw = new Map();
+    for (const p of prevPortraits || []) {
+      if (p?.characterGuid) prevDraw.set(p.characterGuid, p);
+    }
+    const step = act?.steps?.[stepIndex];
+    for (const p of currPortraits || []) {
+      const guid = p.characterGuid;
+      if (!guid) continue;
+      const opThis = (step?.portraitOps || []).find((o) => o.characterGuid === guid);
+      const opTrigger = parseInt(opThis?.portraitTrigger, 10) || 0;
+      const before = prevMap.get(guid);
+      const slotKey = portraitSlotKey(p);
+      const slot = stagePortraitSlot(slotKey);
+      if (!slot) continue;
+      const wasVisible = before?.visible === true;
+      if (!wasVisible) {
+        if (opTrigger !== PORTRAIT_TRIGGER_FADE_IN) {
+          playFadeInOnPortraitImg(slot, p, fadeDur, fadeCurve);
+        }
+        continue;
+      }
+      if (!allowLayoutMove || opTrigger > 0) continue;
+      const after = currMap.get(guid);
+      if (!portraitLayoutStateChanged(before, after)) continue;
+      if (prevReplayStepSkipsImplicitLayoutMove(act, replay, guid)) continue;
+      const from = prevDraw.get(guid);
+      if (!from) continue;
+      slot.style.left = `${from.centerX}px`;
+      slot.style.bottom = `${from.bottomY}px`;
+      playLayoutMoveOnPortraitImg(
+        slot,
+        from.centerX,
+        from.bottomY,
+        p.centerX,
+        p.bottomY,
+        moveDur,
+        moveCurve,
+      );
+    }
+  }
+
+  function snapApproachOnPortraitImg(img, portrait, scaleMult, offsetY) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey) return;
+    const scaleTarget = Math.max(0.01, scaleMult ?? 1);
+    if (Math.abs(scaleTarget - 1) < 0.0001 && !offsetY) return;
+    stopPortraitAnim(slotKey);
+    const baseBottom = portrait.bottomY ?? (parseFloat(img.style.bottom) || 0);
+    const stageDeltaY = (offsetY ?? 0) * PORTRAIT_POS_SCALE;
+    const flip = img.dataset.flipX === "1";
+    img.style.bottom = `${baseBottom + stageDeltaY}px`;
+    img.style.transform = `${basePortraitTransform(flip)} scale(${scaleTarget})`;
+  }
+
+  function playApproachOnPortraitImg(img, portrait, scaleMult, offsetY, durationSec, animCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey) return;
+    const scaleTarget = Math.max(0.01, scaleMult ?? 1);
+    if (Math.abs(scaleTarget - 1) < 0.0001 && !offsetY) return;
+    if (!(durationSec > 0)) {
+      snapApproachOnPortraitImg(img, portrait, scaleMult, offsetY);
+      return;
+    }
+    stopPortraitAnim(slotKey);
+    const fromBottom = parseFloat(img.style.bottom) || portrait.bottomY || 0;
+    const stageDeltaY = (offsetY ?? 0) * PORTRAIT_POS_SCALE;
+    const flip = img.dataset.flipX === "1";
+    const durationMs = durationSec * 1000;
+    const bubble = $("#stageEmotionBubble");
+    const bubbleTracks =
+      bubble?.dataset.slotKey === slotKey && bubble.style.top
+        ? {
+            fromTop: parseFloat(bubble.style.top),
+            deltaBottom: stageDeltaY,
+          }
+        : null;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      const scale = 1 + (scaleTarget - 1) * eased;
+      img.style.bottom = `${fromBottom + stageDeltaY * eased}px`;
+      img.style.transform = `${basePortraitTransform(flip)} scale(${scale})`;
+      if (bubbleTracks) {
+        bubble.style.top = `${bubbleTracks.fromTop - bubbleTracks.deltaBottom * eased}px`;
+      }
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else portraitAnimRafs.delete(slotKey);
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  /** 舞台立绘显示高度（Unity 预览带 width/height；Node 预览用 natural×nativeScale）。 */
+  function portraitLayoutHeight(p, slot) {
+    const h = Number(p?.height);
+    if (Number.isFinite(h) && h > 0) return h;
+    return (slot?.firstElementChild?.naturalHeight || p.nativeHeight || 0) * portraitNativeScale(p);
+  }
+
+  /** 钻出起点竖直位移（正值=在 transform 中向下偏移，使头顶落在揭示线之下）。 */
+  function computeEmergeStartDyWeb(p, vis, img) {
+    const dialogBottom =
+      vis?.portraitEmergeDialogBottomHeight ?? STAGE_DIALOG_BOTTOM_HEIGHT;
+    const margin = Math.max(0, vis?.portraitEmergeHiddenMargin ?? 12);
+    const bottomY = Number(p?.bottomY) || 0;
+    const height = portraitLayoutHeight(p, img);
+    const topFromBottom = bottomY + height;
+    const revealLine = dialogBottom - margin;
+    return Math.max(0, topFromBottom - revealLine);
+  }
+
+  /** 立绘在舞台上的水平中心（触发效果可能只改 DOM，未回写 preview 数据）。 */
+  function portraitEffectiveCenterX(img, portrait) {
+    if (img?.style?.left) {
+      const parsed = parseFloat(img.style.left);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return portrait?.centerX ?? REF_W / 2;
+  }
+
+  function portraitEffectiveWidth(portrait, slot) {
+    const w = Number(portrait?.width);
+    if (Number.isFinite(w) && w > 0) return w;
+    return (slot?.firstElementChild?.naturalWidth || 0) * portraitNativeScale(portrait);
+  }
+
+  /**
+   * 进入/离开画面：从距当前站位更近的左或右缘外起止（对齐 StoryPortraitEnterMotion.ComputeStartOffset）。
+   * @param {number} [centerX] 当前水平中心（画布坐标）；未传则用 portrait.centerX。
+   * @param {number} [width] 立绘显示宽度；未传则用 portrait.width。
+   */
+  function computeEnterStartOffsetWeb(p, margin, centerX, width) {
+    const w = width ?? (p.width || 0);
+    const cx = centerX ?? p.centerX ?? REF_W / 2;
+    const halfW = w * 0.5;
+    const m = Math.max(0, margin ?? 64);
+    const dLeft = cx;
+    const dRight = REF_W - cx;
+    if (dLeft <= dRight) {
+      return { dx: -(dLeft + halfW + m), dy: 0 };
+    }
+    return { dx: dRight + halfW + m, dy: 0 };
+  }
+
+  function playShakeOnPortraitImg(img, magnitude, durationSec) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || magnitude <= 0 || durationSec <= 0) return;
+    stopPortraitAnim(slotKey);
+    const base = basePortraitTransform(img.dataset.flipX === "1");
+    const endAt = performance.now() + durationSec * 1000;
+    const bubble = $("#stageEmotionBubble");
+    const moveBubble = (dx, dy) => {
+      if (bubble.dataset.slotKey !== slotKey) return;
+      bubble.style.marginLeft = `${dx}px`;
+      bubble.style.marginTop = `${dy}px`;
+    };
+
+    const tick = (now) => {
+      if (now >= endAt) {
+        img.style.transform = base;
+        moveBubble(0, 0);
+        portraitAnimRafs.delete(slotKey);
+        return;
+      }
+      const dx = (Math.random() * 2 - 1) * magnitude;
+      const dy = (Math.random() * 2 - 1) * magnitude;
+      img.style.transform = portraitTransformWithOffset(img, dx, dy);
+      moveBubble(dx, dy);
+      portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playShakeOnStageBackground(magnitude, durationSec) {
+    const bg = $("#stageBg");
+    if (!bg || bg.style.display === "none" || magnitude <= 0 || durationSec <= 0) return;
+    stopPortraitAnim(STAGE_BG_SHAKE_KEY);
+    const endAt = performance.now() + durationSec * 1000;
+
+    const tick = (now) => {
+      if (now >= endAt) {
+        resetStageBackgroundTransform();
+        portraitAnimRafs.delete(STAGE_BG_SHAKE_KEY);
+        return;
+      }
+      const dx = (Math.random() * 2 - 1) * magnitude;
+      const dy = (Math.random() * 2 - 1) * magnitude;
+      bg.style.transform = `translate(${dx}px, ${dy}px)`;
+      portraitAnimRafs.set(STAGE_BG_SHAKE_KEY, requestAnimationFrame(tick));
+    };
+    portraitAnimRafs.set(STAGE_BG_SHAKE_KEY, requestAnimationFrame(tick));
+  }
+
+  function playBowOnPortraitImg(img, offsetY, downSec, holdSec, upSec) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || offsetY <= 0) return;
+    stopPortraitAnim(slotKey);
+    const bubble = $("#stageEmotionBubble");
+    const moveBubble = (dx, dy) => {
+      if (bubble.dataset.slotKey !== slotKey) return;
+      bubble.style.marginLeft = `${dx}px`;
+      bubble.style.marginTop = `${dy}px`;
+    };
+    const tDown = Math.max(0.01, downSec) * 1000;
+    const tHold = Math.max(0, holdSec) * 1000;
+    const tUp = Math.max(0.01, upSec) * 1000;
+    const t0 = performance.now();
+
+  const tick = (now) => {
+      const elapsed = now - t0;
+      let dy = 0;
+      if (elapsed < tDown) {
+        dy = (elapsed / tDown) * offsetY;
+      } else if (elapsed < tDown + tHold) {
+        dy = offsetY;
+      } else if (elapsed < tDown + tHold + tUp) {
+        const u = (elapsed - tDown - tHold) / tUp;
+        dy = offsetY * (1 - u);
+      } else {
+        img.style.transform = basePortraitTransform(img.dataset.flipX === "1");
+        moveBubble(0, 0);
+        portraitAnimRafs.delete(slotKey);
+        return;
+      }
+      img.style.transform = portraitTransformWithOffset(img, 0, dy);
+      moveBubble(0, dy);
+      portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function defaultPortraitEnterAnimCurve() {
+    return { keys: [{ time: 0, value: 0 }, { time: 1, value: 1 }] };
+  }
+
+  function defaultPortraitFadeInAnimCurve() {
+    return defaultPortraitEnterAnimCurve();
+  }
+
+  function defaultPortraitLeaveMoveAnimCurve() {
+    return defaultPortraitEnterAnimCurve();
+  }
+
+  function defaultPortraitLeaveFadeAnimCurve() {
+    return { keys: [{ time: 0, value: 0 }, { time: 1, value: 1 }] };
+  }
+
+  function portraitTargetBrightness(p) {
+    const f = portraitBrightnessFilter(p);
+    if (f === "none") return 1;
+    const m = /brightness\(([\d.]+)\)/.exec(f);
+    return m ? parseFloat(m[1]) : 1;
+  }
+
+  function portraitFilterBrightness(value) {
+    const v = Math.max(0, value);
+    if (v >= 0.999) return "none";
+    return `brightness(${v.toFixed(4)})`;
+  }
+
+  function playFadeInOnPortraitImg(img, portrait, durationSec, animCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || durationSec <= 0) return;
+    stopPortraitFadeAnim(slotKey);
+    const targetB = portraitTargetBrightness(portrait);
+    const durationMs = Math.max(10, durationSec * 1000);
+    img.style.filter = portraitFilterBrightness(0);
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      img.style.filter = portraitFilterBrightness(targetB * eased);
+      if (raw < 1) portraitFadeRafs.set(slotKey, requestAnimationFrame(tick));
+      else {
+        img.style.filter = portraitBrightnessFilter(portrait);
+        portraitFadeRafs.delete(slotKey);
+      }
+    };
+    portraitFadeRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playLeaveOnPortraitImg(img, portrait, margin, durationSec, moveCurve, fadeEnabled, fadeCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || durationSec <= 0) return;
+    stopAllPortraitAnims(slotKey);
+    const cx = portraitEffectiveCenterX(img, portrait);
+    const w = portraitEffectiveWidth(portrait, img);
+    const exit = computeEnterStartOffsetWeb(portrait, margin, cx, w);
+    const durationMs = Math.max(10, durationSec * 1000);
+    const bubble = $("#stageEmotionBubble");
+    const moveBubble = (dx, dy) => {
+      if (bubble.dataset.slotKey !== slotKey) return;
+      bubble.style.marginLeft = `${dx}px`;
+      bubble.style.marginTop = `${dy}px`;
+    };
+    if (fadeEnabled) img.style.opacity = "1";
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const moveT = Math.max(0, Math.min(1, evaluateAnimCurve(moveCurve, raw)));
+      const dx = exit.dx * moveT;
+      const dy = exit.dy * moveT;
+      img.style.transform = portraitTransformWithOffset(img, dx, dy);
+      if (fadeEnabled) {
+        const fadeT = Math.max(0, Math.min(1, evaluateAnimCurve(fadeCurve, raw)));
+        img.style.opacity = String(1 - fadeT);
+      }
+      moveBubble(dx, dy);
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else {
+        img.style.visibility = "hidden";
+        img.style.opacity = fadeEnabled ? "0" : "";
+        img.style.transform = basePortraitTransform(img.dataset.flipX === "1");
+        moveBubble(0, 0);
+        if (bubble.dataset.slotKey === slotKey) hideEmotionBubble();
+        portraitAnimRafs.delete(slotKey);
+      }
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playEmergeOnPortraitImg(img, portrait, startDy, durationSec, animCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || durationSec <= 0 || startDy <= 0) return;
+    stopPortraitAnim(slotKey);
+    const durationMs = Math.max(10, durationSec * 1000);
+    const bubble = $("#stageEmotionBubble");
+    const moveBubble = (dx, dy) => {
+      if (bubble.dataset.slotKey !== slotKey) return;
+      bubble.style.marginLeft = `${dx}px`;
+      bubble.style.marginTop = `${dy}px`;
+    };
+    img.style.transform = portraitTransformWithOffset(img, 0, startDy);
+    moveBubble(0, startDy);
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      const dy = startDy * (1 - eased);
+      img.style.transform = portraitTransformWithOffset(img, 0, dy);
+      moveBubble(0, dy);
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else {
+        img.style.transform = basePortraitTransform(img.dataset.flipX === "1");
+        moveBubble(0, 0);
+        portraitAnimRafs.delete(slotKey);
+      }
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function playEnterOnPortraitImg(img, portrait, margin, durationSec, animCurve) {
+    const slotKey = img.dataset.slotKey;
+    if (!slotKey || durationSec <= 0) return;
+    stopPortraitAnim(slotKey);
+    const start = computeEnterStartOffsetWeb(portrait, margin, undefined, portraitEffectiveWidth(portrait, img));
+    const durationMs = Math.max(10, durationSec * 1000);
+    const bubble = $("#stageEmotionBubble");
+    const moveBubble = (dx, dy) => {
+      if (bubble.dataset.slotKey !== slotKey) return;
+      bubble.style.marginLeft = `${dx}px`;
+      bubble.style.marginTop = `${dy}px`;
+    };
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = Math.min(1, (now - t0) / durationMs);
+      const eased = Math.max(0, Math.min(1, evaluateAnimCurve(animCurve, raw)));
+      const dx = start.dx * (1 - eased);
+      const dy = start.dy * (1 - eased);
+      img.style.transform = portraitTransformWithOffset(img, dx, dy);
+      moveBubble(dx, dy);
+      if (raw < 1) portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+      else {
+        img.style.transform = basePortraitTransform(img.dataset.flipX === "1");
+        moveBubble(0, 0);
+        portraitAnimRafs.delete(slotKey);
+      }
+    };
+    portraitAnimRafs.set(slotKey, requestAnimationFrame(tick));
+  }
+
+  function portraitTriggerTargetImages(preview) {
+    const list = preview.portraits || [];
+    const speakerGuid = preview.speakerGuid || "";
+    const targets = speakerGuid ? list.filter((p) => p.characterGuid === speakerGuid) : list;
+    const result = [];
+    for (const p of targets) {
+      const slotKey = portraitSlotKey(p);
+      const img = stagePortraitSlot(slotKey);
+      if (img) result.push({ img, portrait: p });
+    }
+    return result;
+  }
+
+  const choiceAnimRafs = new Map();
+  /** @type {Promise<void> | null} */
+  let choiceExitPromise = null;
+  let lastChoicesRenderKey = "";
+  let lastChoicesVisible = false;
+
+
+  function defaultChoiceSelectAnimCurve() {
+    return { keys: [{ time: 0, value: 0 }, { time: 1, value: 1 }] };
+  }
+
+  function evaluateAnimCurve(curve, t) {
+    if (window.StoryAnimCurve) return StoryAnimCurve.evaluate(curve, t, t);
+    return t;
+  }
+
+  function choiceAnimCfg() {
+    const src = dialogVisualCatalog();
+    return {
+      enabled: src.choiceAnimEnabled !== false,
+      enterDur: src.choiceAnimEnterDuration > 0 ? src.choiceAnimEnterDuration : 0.28,
+      exitDur: src.choiceAnimExitDuration > 0 ? src.choiceAnimExitDuration : 0.18,
+      lift: Math.max(0, src.choiceAnimLiftOffset ?? 28),
+      stagger: Math.max(0, src.choiceAnimStagger ?? 0.06),
+    };
+  }
+
+  function choiceSelectAnimCfg() {
+    const src = dialogVisualCatalog();
+    const extent =
+      src.choiceSelectScaleExtent != null && src.choiceSelectScaleExtent >= 0
+        ? src.choiceSelectScaleExtent
+        : 0.08;
+    let animCurve = src.choiceSelectAnimCurve;
+    if (!animCurve?.keys?.length && src.choiceSelectFadeCurve?.keys?.length) {
+      animCurve = {
+        keys: src.choiceSelectFadeCurve.keys.map((k) => ({
+          time: k.time,
+          value: 1 - k.value,
+        })),
+      };
+    }
+    return {
+      enabled: src.choiceAnimEnabled !== false,
+      duration: src.choiceSelectAnimDuration > 0 ? src.choiceSelectAnimDuration : 0.22,
+      advanceDelay:
+        src.choiceSelectAdvanceDelay != null && src.choiceSelectAdvanceDelay >= 0
+          ? src.choiceSelectAdvanceDelay
+          : 0.2,
+      animCurve: animCurve?.keys?.length ? animCurve : defaultChoiceSelectAnimCurve(),
+      scaleExtent: extent,
+    };
+  }
+
+  function snapChoiceElementAtRest(el) {
+    cancelChoiceAnim(el);
+    el.style.opacity = "1";
+    el.style.transform = "";
+  }
+
+  /** 从点选时刻起计时，与选中淡出动画并行；0 表示立即进下一句。 */
+  function scheduleChoiceSelectAdvance(onDone, delaySec) {
+    const delayMs = Math.max(0, delaySec ?? 0) * 1000;
+    if (!onDone) return null;
+    if (delayMs > 0) return setTimeout(onDone, delayMs);
+    onDone();
+    return null;
+  }
+
+  function choiceSelectTransform(scale) {
+    if (Math.abs(scale - 1) < 0.0001) return "";
+    return `scale(${scale})`;
+  }
+
+  /** 编辑预览点选项时的短按反馈（不改变选项列表）。 */
+  function playChoiceClickPulse(el) {
+    const cfg = choiceSelectAnimCfg();
+    if (!cfg.enabled || !el) return;
+    cancelChoiceAnim(el);
+    const extent = cfg.scaleExtent;
+    const durationMs = Math.min(Math.max(80, cfg.duration * 500), 160);
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = durationMs <= 0 ? 1 : Math.min(1, (now - t0) / durationMs);
+      const strength = raw < 0.45 ? raw / 0.45 : (1 - raw) / 0.55;
+      const scale = 1 + extent * strength;
+      el.style.transform = choiceSelectTransform(scale);
+      if (raw < 1) choiceAnimRafs.set(el, requestAnimationFrame(tick));
+      else {
+        choiceAnimRafs.delete(el);
+        el.style.transform = "";
+      }
+    };
+    choiceAnimRafs.set(el, requestAnimationFrame(tick));
+  }
+
+  function choiceElementTransform(lift, scale) {
+    const parts = [];
+    if (lift) parts.push(`translateY(${lift}px)`);
+    if (scale != null && Math.abs(scale - 1) > 0.0001) parts.push(`scale(${scale})`);
+    return parts.length ? parts.join(" ") : "";
+  }
+
+  function easeOutCubic(t) {
+    return 1 - (1 - t) ** 3;
+  }
+
+  function easeInCubic(t) {
+    return t ** 3;
+  }
+
+  function cancelChoiceAnim(el) {
+    const id = choiceAnimRafs.get(el);
+    if (id != null) cancelAnimationFrame(id);
+    choiceAnimRafs.delete(el);
+  }
+
+  function animateChoiceElement(el, opts) {
+    cancelChoiceAnim(el);
+    const {
+      fromOpacity,
+      toOpacity,
+      fromLift,
+      toLift,
+      durationMs,
+      delayMs,
+      ease,
+      onDone,
+    } = opts;
+    const run = () => {
+      const t0 = performance.now();
+      const tick = (now) => {
+        const raw = durationMs <= 0 ? 1 : Math.min(1, (now - t0) / durationMs);
+        const e = ease(raw);
+        el.style.opacity = String(fromOpacity + (toOpacity - fromOpacity) * e);
+        const lift = fromLift + (toLift - fromLift) * e;
+        el.style.transform = choiceElementTransform(lift, null);
+        if (raw < 1) choiceAnimRafs.set(el, requestAnimationFrame(tick));
+        else {
+          choiceAnimRafs.delete(el);
+          el.style.transform = "";
+          el.style.opacity = toOpacity === 1 ? "" : String(toOpacity);
+          onDone?.();
+        }
+      };
+      choiceAnimRafs.set(el, requestAnimationFrame(tick));
+    };
+    if (delayMs > 0) setTimeout(run, delayMs);
+    else run();
+  }
+
+  function choicesRenderKey(list) {
+    if (!list?.length) return "";
+    return list
+      .map((c, i) => {
+        const idx = c.index ?? i;
+        return [
+          idx,
+          c.left,
+          c.top,
+          c.width,
+          c.height,
+          c.fontSize,
+          c.text,
+          c.highlighted ? 1 : 0,
+        ].join(":");
+      })
+      .join("|");
+  }
+
+  function scheduleChoicesEnter(host) {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => playChoicesEnter(host));
+    });
+  }
+
+  function playChoicesEnter(host) {
+    const cfg = choiceAnimCfg();
+    if (!cfg.enabled) return;
+    [...host.children].forEach((el, i) => {
+      const currentOpacity = el.style.opacity === "" ? 1 : parseFloat(el.style.opacity) || 0;
+      let fromLift = cfg.lift;
+      if (el.style.transform) {
+        const m = /translateY\(([-\d.]+)px\)/.exec(el.style.transform);
+        if (m) fromLift = parseFloat(m[1]) || 0;
+      }
+      animateChoiceElement(el, {
+        fromOpacity: currentOpacity,
+        toOpacity: 1,
+        fromLift,
+        toLift: 0,
+        durationMs: cfg.enterDur * 1000,
+        delayMs: i * cfg.stagger * 1000,
+        ease: easeOutCubic,
+      });
+    });
+  }
+
+  function playChoicesExit(host) {
+    const cfg = choiceAnimCfg();
+    const children = [...host.children];
+    if (!cfg.enabled || children.length === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let pending = children.length;
+      const done = () => {
+        pending -= 1;
+        if (pending <= 0) resolve();
+      };
+      children.forEach((el, i) => {
+        const fromOpacity = el.style.opacity === "" ? 1 : parseFloat(el.style.opacity) || 0;
+        animateChoiceElement(el, {
+          fromOpacity,
+          toOpacity: 0,
+          fromLift: 0,
+          toLift: cfg.lift,
+          durationMs: cfg.exitDur * 1000,
+          delayMs: i * cfg.stagger * 1000,
+          ease: easeInCubic,
+          onDone: done,
+        });
+      });
+    });
+  }
+
+  function playChoiceSelectedExit(host, selectedEl, onDone) {
+    const cfg = choiceSelectAnimCfg();
+    clearTimeout(choiceAdvanceTimer);
+    choiceAdvanceTimer = null;
+    if (selectedEl) {
+      snapChoiceElementAtRest(selectedEl);
+    }
+    const pinnedLeft = selectedEl?.style.left ?? "";
+    const pinnedTop = selectedEl?.style.top ?? "";
+
+    [...host.children].forEach((el) => {
+      if (el === selectedEl) return;
+      cancelChoiceAnim(el);
+      el.remove();
+    });
+
+    if (selectedEl) {
+      selectedEl.style.left = pinnedLeft;
+      selectedEl.style.top = pinnedTop;
+    }
+
+    if (!cfg.enabled || !selectedEl) {
+      while (host.firstChild) host.removeChild(host.firstChild);
+      host.style.display = "none";
+      lastChoicesVisible = false;
+      lastChoicesRenderKey = "";
+      choiceAdvanceTimer = scheduleChoiceSelectAdvance(onDone, 0);
+      return;
+    }
+
+    choiceAdvanceTimer = scheduleChoiceSelectAdvance(onDone, cfg.advanceDelay);
+
+    const finish = () => {
+      while (host.firstChild) host.removeChild(host.firstChild);
+      host.style.display = "none";
+      lastChoicesVisible = false;
+      lastChoicesRenderKey = "";
+    };
+
+    const durationMs = cfg.duration * 1000;
+    const t0 = performance.now();
+    const tick = (now) => {
+      const raw = durationMs <= 0 ? 1 : Math.min(1, (now - t0) / durationMs);
+      const strength = Math.max(0, Math.min(1, evaluateAnimCurve(cfg.animCurve, raw)));
+      selectedEl.style.opacity = String(1 - strength);
+      const scale = 1 + strength * cfg.scaleExtent;
+      selectedEl.style.transform = choiceSelectTransform(scale);
+      selectedEl.style.left = pinnedLeft;
+      selectedEl.style.top = pinnedTop;
+      if (raw < 1) choiceAnimRafs.set(selectedEl, requestAnimationFrame(tick));
+      else {
+        choiceAnimRafs.delete(selectedEl);
+        finish();
+      }
+    };
+    choiceAnimRafs.set(selectedEl, requestAnimationFrame(tick));
+  }
+
+  function portraitTriggerDurationSec(trigger) {
+    const vis = dialogVisualCatalog();
+    switch (trigger) {
+      case PORTRAIT_TRIGGER_SHAKE:
+        return (vis.portraitShakeMagnitude ?? 10) > 0 ? vis.portraitShakeDuration ?? 0.2 : 0;
+      case PORTRAIT_TRIGGER_BACKGROUND_SHAKE:
+        return (vis.backgroundShakeMagnitude ?? 16) > 0 ? vis.backgroundShakeDuration ?? 0.2 : 0;
+      case PORTRAIT_TRIGGER_BOW:
+        return (vis.portraitBowOffsetY ?? 48) > 0
+          ? (vis.portraitBowMoveDownDuration ?? 0.12)
+              + (vis.portraitBowHoldDuration ?? 0.28)
+              + (vis.portraitBowMoveUpDuration ?? 0.12)
+          : 0;
+      case PORTRAIT_TRIGGER_ENTER:
+        return vis.portraitEnterDuration ?? 0.45;
+      case PORTRAIT_TRIGGER_FADE_IN:
+        return vis.portraitFadeInDuration ?? 0.4;
+      case PORTRAIT_TRIGGER_LEAVE:
+        return vis.portraitLeaveDuration ?? 0.4;
+      case PORTRAIT_TRIGGER_MOVE_LEFT:
+      case PORTRAIT_TRIGGER_MOVE_RIGHT:
+      case PORTRAIT_TRIGGER_MOVE_CENTER:
+        return vis.portraitMoveToSideDuration ?? vis.portraitEnterDuration ?? 0.45;
+      case PORTRAIT_TRIGGER_APPROACH:
+        return vis.portraitApproachDuration ?? 0.4;
+      case PORTRAIT_TRIGGER_EMERGE:
+        return vis.portraitEmergeDuration ?? 0.45;
+      default:
+        return 0;
+    }
+  }
+
+  function playPortraitLeaveForPreview(preview) {
+    const vis = dialogVisualCatalog();
+    const margin = vis.portraitLeaveOutsideMargin ?? 64;
+    const dur = vis.portraitLeaveDuration ?? 0.4;
+    const fadeEnabled = vis.portraitLeaveFadeEnabled !== false;
+    let moveCurve = vis.portraitLeaveMoveAnimCurve;
+    let fadeCurve = vis.portraitLeaveFadeAnimCurve;
+    if (!moveCurve?.keys?.length) moveCurve = defaultPortraitLeaveMoveAnimCurve();
+    if (!fadeCurve?.keys?.length) fadeCurve = defaultPortraitLeaveFadeAnimCurve();
+    const targets = portraitTriggerTargetImages(preview);
+    for (const { img, portrait } of targets) {
+      playLeaveOnPortraitImg(img, portrait, margin, dur, moveCurve, fadeEnabled, fadeCurve);
+    }
+  }
+
+  function portraitImageTarget(preview, characterGuid) {
+    const p = (preview?.portraits || []).find((x) => x.characterGuid === characterGuid);
+    if (!p) return null;
+    const img = stagePortraitSlot(portraitSlotKey(p));
+    if (!img) return null;
+    return { img, portrait: p };
+  }
+
+  /** 先播本句触发效果，再按句末「离开画面」开关衔接离开（对齐 Panel_StoryDialog）。 */
+  function playChainedPortraitEffects(preview, step) {
+    clearPortraitTriggerChain();
+    playPortraitOpTriggers(preview, step);
+    const trigger = parseInt(preview?.portraitTrigger, 10) || 0;
+    const chainLeave = !!step?.leaveScreenAfterTrigger && trigger !== PORTRAIT_TRIGGER_LEAVE;
+    const runLeave = () => {
+      if (chainLeave) playPortraitLeaveForPreview(preview);
+    };
+    if (trigger > 0) {
+      playStepPortraitTrigger(preview);
+      if (chainLeave) {
+        const delayMs = Math.max(0, portraitTriggerDurationSec(trigger) * 1000);
+        portraitTriggerChainTimer = setTimeout(runLeave, delayMs);
+      }
+    } else if (chainLeave) {
+      runLeave();
+    }
+  }
+
+  function portraitTriggerNeedsPortraitTargets(trigger) {
+    const t = parseInt(trigger, 10) || 0;
+    return t > 0 && t !== PORTRAIT_TRIGGER_BACKGROUND_SHAKE;
+  }
+
+  function playPortraitOpTriggers(preview, step) {
+    for (const op of step?.portraitOps || []) {
+      const trigger = parseInt(op?.portraitTrigger, 10) || 0;
+      if (!trigger || op.visible === false || !op.characterGuid) continue;
+      if (trigger === PORTRAIT_TRIGGER_BACKGROUND_SHAKE) {
+        playPortraitTriggerEffect(trigger, []);
+        continue;
+      }
+      const target = portraitImageTarget(preview, op.characterGuid);
+      if (!target) continue;
+      playPortraitTriggerEffect(trigger, [target]);
+    }
+  }
+
+  /** 对齐 Panel_StoryDialog：有说话者只作用该角色，旁白则作用场上全部立绘。 */
+  function playStepPortraitTrigger(preview) {
+    const trigger = parseInt(preview?.portraitTrigger, 10) || 0;
+    if (!trigger) return;
+    if (!portraitTriggerNeedsPortraitTargets(trigger)) {
+      playPortraitTriggerEffect(trigger, []);
+      return;
+    }
+    const targets = portraitTriggerTargetImages(preview);
+    if (!targets.length) return;
+    playPortraitTriggerEffect(trigger, targets);
+  }
+
+  function isPersistedPortraitMoveTrigger(trigger) {
+    const t = parseInt(trigger, 10) || 0;
+    return (
+      t === PORTRAIT_TRIGGER_MOVE_LEFT
+      || t === PORTRAIT_TRIGGER_MOVE_RIGHT
+      || t === PORTRAIT_TRIGGER_MOVE_CENTER
+    );
+  }
+
+  function snapMoveTriggerOnTargets(trigger, targets) {
+    if (!targets?.length || !isPersistedPortraitMoveTrigger(trigger)) return;
+    if (trigger === PORTRAIT_TRIGGER_MOVE_CENTER) {
+      const targetX = portraitTargetScreenCenterX();
+      for (const { img, portrait } of targets) snapMoveToSideOnPortraitImg(img, portrait, targetX);
+      return;
+    }
+    const side = trigger === PORTRAIT_TRIGGER_MOVE_LEFT ? "left" : "right";
+    for (const { img, portrait } of targets) {
+      snapMoveToSideOnPortraitImg(img, portrait, portraitTargetCenterXForSide(portrait, side));
+    }
+  }
+
+  /** 对齐运行时 CommitPortraitCarriedStage：移动类触发在台词播放后应保持站位，选项界面不重播动画。 */
+  function snapPersistedMoveTriggersForStep(preview, step) {
+    if (!preview || !step) return;
+    for (const op of step.portraitOps || []) {
+      const trigger = parseInt(op?.portraitTrigger, 10) || 0;
+      if (!isPersistedPortraitMoveTrigger(trigger) || op.visible === false || !op.characterGuid) continue;
+      const target = portraitImageTarget(preview, op.characterGuid);
+      if (target) snapMoveTriggerOnTargets(trigger, [target]);
+    }
+    const trigger = parseInt(preview.portraitTrigger, 10) || 0;
+    if (!isPersistedPortraitMoveTrigger(trigger)) return;
+    const targets = portraitTriggerTargetImages(preview);
+    if (targets.length) snapMoveTriggerOnTargets(trigger, targets);
+  }
+
+  function stepHasPersistedMoveTrigger(step) {
+    if (!step) return false;
+    if (isPersistedPortraitMoveTrigger(step.portraitTrigger)) return true;
+    return (step.portraitOps || []).some(
+      (op) =>
+        op?.visible !== false
+        && op?.characterGuid
+        && isPersistedPortraitMoveTrigger(op.portraitTrigger),
+    );
+  }
+
+  /** 上一句已播过左/右/中移动时，站场图在下一句才记账，勿再播隐式 layout 移动。 */
+  function prevReplayStepSkipsImplicitLayoutMove(act, replay, characterGuid) {
+    if (!replay || replay.length < 2 || !characterGuid) return false;
+    const prevStep = act?.steps?.[replay[replay.length - 2]];
+    const moveStage = globalThis.PortraitMoveStage;
+    if (!prevStep || !moveStage?.stageSpeech?.(prevStep)) return false;
+    const speaker = prevStep.speakerGuid;
+    const stepTrigger = parseInt(prevStep.portraitTrigger, 10) || 0;
+    if (isPersistedPortraitMoveTrigger(stepTrigger) && (!speaker || speaker === characterGuid)) {
+      return true;
+    }
+    for (const op of prevStep.portraitOps || []) {
+      if (op?.characterGuid !== characterGuid || op.visible === false) continue;
+      if (isPersistedPortraitMoveTrigger(op.portraitTrigger)) return true;
+    }
+    return false;
+  }
+
+  function playPortraitTriggerEffect(trigger, targets) {
+    const vis = dialogVisualCatalog();
+
+    if (trigger === PORTRAIT_TRIGGER_BACKGROUND_SHAKE) {
+      const mag = vis.backgroundShakeMagnitude ?? 16;
+      const dur = vis.backgroundShakeDuration ?? 0.2;
+      playShakeOnStageBackground(mag, dur);
+      return;
+    }
+
+    if (!targets?.length) return;
+
+    if (trigger === PORTRAIT_TRIGGER_SHAKE) {
+      const mag = vis.portraitShakeMagnitude ?? 10;
+      const dur = vis.portraitShakeDuration ?? 0.2;
+      if (mag <= 0) return;
+      for (const { img } of targets) playShakeOnPortraitImg(img, mag, dur);
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_BOW) {
+      const offsetY = vis.portraitBowOffsetY ?? 48;
+      if (offsetY <= 0) return;
+      const down = vis.portraitBowMoveDownDuration ?? 0.12;
+      const hold = vis.portraitBowHoldDuration ?? 0.28;
+      const up = vis.portraitBowMoveUpDuration ?? 0.12;
+      for (const { img } of targets) playBowOnPortraitImg(img, offsetY, down, hold, up);
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_ENTER) {
+      const margin = vis.portraitEnterOutsideMargin ?? 64;
+      const dur = vis.portraitEnterDuration ?? 0.45;
+      let animCurve = vis.portraitEnterAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitEnterAnimCurve();
+      for (const { img, portrait } of targets) {
+        playEnterOnPortraitImg(img, portrait, margin, dur, animCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_FADE_IN) {
+      const dur = vis.portraitFadeInDuration ?? 0.4;
+      let animCurve = vis.portraitFadeInAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitFadeInAnimCurve();
+      for (const { img, portrait } of targets) {
+        playFadeInOnPortraitImg(img, portrait, dur, animCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_LEAVE) {
+      const margin = vis.portraitLeaveOutsideMargin ?? 64;
+      const dur = vis.portraitLeaveDuration ?? 0.4;
+      const fadeEnabled = vis.portraitLeaveFadeEnabled !== false;
+      let moveCurve = vis.portraitLeaveMoveAnimCurve;
+      let fadeCurve = vis.portraitLeaveFadeAnimCurve;
+      if (!moveCurve?.keys?.length) moveCurve = defaultPortraitLeaveMoveAnimCurve();
+      if (!fadeCurve?.keys?.length) fadeCurve = defaultPortraitLeaveFadeAnimCurve();
+      for (const { img, portrait } of targets) {
+        playLeaveOnPortraitImg(img, portrait, margin, dur, moveCurve, fadeEnabled, fadeCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_MOVE_CENTER) {
+      const dur = vis.portraitMoveToSideDuration ?? vis.portraitEnterDuration ?? 0.45;
+      let animCurve = vis.portraitMoveToSideAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = vis.portraitEnterAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitEnterAnimCurve();
+      const targetX = portraitTargetScreenCenterX();
+      for (const { img, portrait } of targets) {
+        playMoveToSideOnPortraitImg(img, portrait, targetX, dur, animCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_MOVE_LEFT || trigger === PORTRAIT_TRIGGER_MOVE_RIGHT) {
+      const dur = vis.portraitMoveToSideDuration ?? vis.portraitEnterDuration ?? 0.45;
+      let animCurve = vis.portraitMoveToSideAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = vis.portraitEnterAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitEnterAnimCurve();
+      const side = trigger === PORTRAIT_TRIGGER_MOVE_LEFT ? "left" : "right";
+      for (const { img, portrait } of targets) {
+        const targetX = portraitTargetCenterXForSide(portrait, side);
+        playMoveToSideOnPortraitImg(img, portrait, targetX, dur, animCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_APPROACH) {
+      const scaleMult = vis.portraitApproachScale ?? 1.12;
+      const offsetY = vis.portraitApproachOffsetY ?? 0;
+      const dur = vis.portraitApproachDuration ?? 0.4;
+      let animCurve = vis.portraitApproachAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitEnterAnimCurve();
+      for (const { img, portrait } of targets) {
+        playApproachOnPortraitImg(img, portrait, scaleMult, offsetY, dur, animCurve);
+      }
+      return;
+    }
+
+    if (trigger === PORTRAIT_TRIGGER_EMERGE) {
+      const dur = vis.portraitEmergeDuration ?? 0.45;
+      let animCurve = vis.portraitEmergeAnimCurve;
+      if (!animCurve?.keys?.length) animCurve = defaultPortraitEnterAnimCurve();
+      for (const { img: slot, portrait } of targets) {
+        const serial = stageRenderSerial;
+        const runEmerge = () => {
+          if (serial !== stageRenderSerial || !slot.isConnected) return;
+          const dy = computeEmergeStartDyWeb(portrait, vis, slot);
+          if (dy > 0) playEmergeOnPortraitImg(slot, portrait, dy, dur, animCurve);
+        };
+        const sprite = slot.firstElementChild;
+        if (!portrait.height && !sprite.naturalHeight && sprite.dataset.pendingKey) {
+          sprite.addEventListener("load", runEmerge, { once: true });
+        } else runEmerge();
+      }
+    }
+  }
+
+  function applyPortraitStyles(slot, p) {
+    const sprite = slot.firstElementChild;
+    sprite.style.width = p.width ? `${p.width}px` : "auto";
+    sprite.style.height = p.height ? `${p.height}px` : "auto";
+    slot.style.setProperty("--portrait-scale", portraitNativeScale(p));
+    slot.style.left = `${p.centerX}px`;
+    slot.style.bottom = `${p.bottomY}px`;
+    slot.style.zIndex = p.speaking ? "2" : "1";
+    slot.style.filter = portraitBrightnessFilter(p);
+    slot.dataset.flipX = p.flipX ? "1" : "0";
+    stopAllPortraitAnims(slot.dataset.slotKey);
+    slot.style.visibility = "";
+    slot.style.opacity = "";
+    slot.style.transform = basePortraitTransform(!!p.flipX);
+  }
+
+  function emotionBubbleItem(preview) {
+    return catalog?.emotionBubbles?.find(e => e.value === preview.emotionBubble);
+  }
+
+
+
+  function hideEmotionBubble() {
+    const el = $("#stageEmotionBubble");
+    el.hidden = true;
+    delete el.dataset.slotKey;
+  }
+
+  function emotionBubbleAnchorPortrait(preview) {
+    const bubble = emotionBubbleItem(preview);
+    const portraits = preview?.portraits || [];
+    if (!preview?.dialog?.hasSpeech || !bubble?.textureGuid) return null;
+    return preview.speakerGuid
+      ? portraits.find((p) => p.characterGuid === preview.speakerGuid)
+      : portraits.length === 1
+        ? portraits[0]
+        : null;
+  }
+
+  function refreshStageEmotionBubbleLayout() {
+    if (playback || !lastStagePreview) return;
+    const el = $("#stageEmotionBubble");
+    const bubble = emotionBubbleItem(lastStagePreview);
+    const target = emotionBubbleAnchorPortrait(lastStagePreview);
+    if (!target || !bubble?.textureGuid) {
+      hideEmotionBubble();
+      return;
+    }
+    placeEmotionBubble(el, target, bubble);
+  }
+
+
+  function portraitBrightnessFromVisual(speaking) {
+    const vis = dialogVisualCatalog();
+    const c = speaking
+      ? vis.speakingPortraitColor || { r: 1, g: 1, b: 1 }
+      : vis.idlePortraitColor || { r: 0.55, g: 0.55, b: 0.55 };
+    const avg = ((c.r ?? 1) + (c.g ?? 1) + (c.b ?? 1)) / 3;
+    if (avg >= 0.98) return "none";
+    return `brightness(${avg.toFixed(3)})`;
+  }
+
+
+
+  function placeEmotionBubble(el, p, item) {
+    const slotKey = portraitSlotKey(p);
+    const slot = stagePortraitSlot(slotKey);
+    const img = slot?.firstElementChild;
+    if (!img?.naturalWidth || img.dataset.mediaKey !== mediaKey(p.spriteGuid, p.spriteFileId)
+        || el.dataset.mediaKey !== mediaKey(
+          item.textureGuid,
+          0,
+          emotionBubbleTextureRevision(item),
+        )) return hideEmotionBubble();
+    const [u, v] = portraitTop(img, p);
+    const w = p.width || img.naturalWidth * portraitNativeScale(p);
+    const h = p.height || img.naturalHeight * portraitNativeScale(p);
+    const s = p.stageScale || 1;
+    const bubbleLayout = emotionBubbleLayoutForItem(item);
+    const centerX =
+      slot.style.left !== "" && Number.isFinite(parseFloat(slot.style.left))
+        ? parseFloat(slot.style.left)
+        : p.centerX;
+    const bottomY =
+      slot.style.bottom !== "" && Number.isFinite(parseFloat(slot.style.bottom))
+        ? parseFloat(slot.style.bottom)
+        : p.bottomY;
+    el.style.left = `${centerX + ((p.flipX ? 1 - u : u) - .5) * w - bubbleLayout.offsetX * s}px`;
+    el.style.top = `${REF_H - bottomY - v * h + bubbleLayout.offsetY * s}px`;
+    el.style.width = el.style.height = `${bubbleLayout.size * s}px`;
+    el.style.setProperty("--bubble-scale", s);
+    el.style.marginTop = el.style.marginLeft = "0px";
+    el.dataset.slotKey = slotKey;
+    el.dataset.kind = item.name;
+    el.hidden = false;
+  }
+
+  function applyContinueIconLayout(layout) {
+    const el = $("#stageAdvance");
+    if (!el) return;
+    const nr = layout || catalog?.dialogLayout;
+    if (!nr?.continueWidth) return;
+    el.style.left = `${nr.continueLeft}px`;
+    el.style.bottom = `${nr.continueBottom}px`;
+    el.style.width = `${nr.continueWidth}px`;
+    el.style.height = `${nr.continueHeight}px`;
+    const icon = el.querySelector(".stage-advance-icon");
+    if (!icon) return;
+    const rgb = ["R", "G", "B"].map((ch) =>
+      Math.round((nr[`continueColor${ch}`] ?? 1) * 255),
+    );
+    icon.style.backgroundColor = `rgba(${rgb.join(", ")}, ${nr.continueColorA ?? 1})`;
+  }
+
+  function applyDialogLayout(layout, dialog) {
+    const nameEl = $("#stageName");
+    const textEl = $("#stageText");
+    const dlg = dialog || {};
+    nameEl.textContent = dlg.speakerName || "";
+    textEl.textContent = dlg.text || "";
+
+    if (!layout) {
+      nameEl.style.cssText = "";
+      textEl.style.cssText = "";
+      return;
+    }
+
+    const nr = layout;
+    const textColor = (prefix) => {
+      const rgb = ["R", "G", "B"].map(key => Math.round((nr[prefix + key] ?? 1) * 255));
+      return `rgba(${rgb.join(", ")}, ${nr[prefix + "A"] ?? 1})`;
+    };
+    nameEl.style.left = `${nr.nameLeft}px`;
+    nameEl.style.bottom = `${nr.nameBottom}px`;
+    nameEl.style.width = `${nr.nameWidth}px`;
+    nameEl.style.height = `${nr.nameHeight}px`;
+    nameEl.style.fontSize = `${nr.nameFontSize}px`;
+    nameEl.style.color = textColor("nameColor");
+    nameEl.style.display = dlg.speakerName ? "flex" : "none";
+
+    textEl.style.color = textColor("infoColor");
+    textEl.style.left = `${nr.infoLeft}px`;
+    textEl.style.bottom = `${nr.infoBottom}px`;
+    textEl.style.width = `${nr.infoWidth}px`;
+    textEl.style.height = `${nr.infoHeight}px`;
+    textEl.style.fontSize = `${nr.infoFontSize}px`;
+    applyContinueIconLayout(nr);
+  }
+
+  function fitStageScale() {
+    const stage = $("#stage");
+    const inner = $("#stageInner");
+    if (!stage || !inner) return;
+    const scale = (stage.clientWidth || 400) / REF_W;
+    inner.style.transform = `scale(${scale})`;
+  }
+
+
+  function choiceUiSoundGuid(kind) {
+    if (kind === "confirm") return catalog?.uiSoundConfirmGuid || "";
+    return catalog?.uiSoundSelectGuid || "";
+  }
+
+  function warmupChoiceUiSounds() {
+    for (const guid of [choiceUiSoundGuid("select"), choiceUiSoundGuid("confirm")]) {
+      if (!guid) continue;
+      void ensureBgmObjectUrl(guid, pickRandomClipIndex(guid));
+    }
+  }
+
+  function bindChoiceBtnSounds(el, { host, index, choices } = {}) {
+    const selectGuid = choiceUiSoundGuid("select");
+    const confirmGuid = choiceUiSoundGuid("confirm");
+    const restoreHighlighted = () => {
+      if (!host || !choices?.length) return;
+      [...host.children].forEach((btn, j) =>
+        btn.classList.toggle("hi", !!choices[j]?.highlighted),
+      );
+    };
+    if (host && choices?.length) {
+      el.onmouseenter = () => {
+        if (selectGuid) void playUiSoundOnce(selectGuid);
+        [...host.children].forEach((btn, j) => btn.classList.toggle("hi", j === index));
+      };
+      el.onmouseleave = restoreHighlighted;
+    } else {
+      el.onmouseenter = selectGuid ? () => playUiSoundOnce(selectGuid) : null;
+      el.onmouseleave = null;
+    }
+    return () => {
+      if (confirmGuid) void playUiSoundOnce(confirmGuid);
+    };
+  }
+
+
+  function stepClearsStageAfter(step) {
+    if (parseInt(step?.portraitTrigger, 10) === PORTRAIT_TRIGGER_LEAVE) return true;
+    return !!step?.leaveScreenAfterTrigger;
+  }
+
+  function stepHasPerOpPortraitTrigger(step) {
+    return (step?.portraitOps || []).some(
+      (op) => op?.visible !== false && op?.characterGuid && parseInt(op.portraitTrigger, 10) > 0,
+    );
+  }
+
+  function stepHasPortraitPlayEffects(step) {
+    if (!step) return false;
+    if (parseInt(step.portraitTrigger, 10) > 0 || step.leaveScreenAfterTrigger) return true;
+    return stepHasPerOpPortraitTrigger(step);
+  }
+
+  function applyPortraitLeaveScreenToStage(step, map, order) {
+    if (!stepClearsStageAfter(step)) return;
+    if (step.speakerGuid) {
+      map.delete(step.speakerGuid);
+      const at = order.indexOf(step.speakerGuid);
+      if (at >= 0) order.splice(at, 1);
+      return;
+    }
+    map.clear();
+    order.length = 0;
+  }
+
+  function accumulateStagePortraitStates(act, replay, map) {
+    if (!act?.steps?.length) return;
+    const order = [];
+    for (const guid of map.keys()) order.push(guid);
+    for (const [i, index] of replay.entries()) {
+      const step = act.steps[index];
+      const ops = step?.portraitOps;
+      if (ops?.length) {
+        const keep = new Set();
+        for (const op of ops) {
+          if (op?.characterGuid) keep.add(op.characterGuid);
+        }
+        for (let k = order.length - 1; k >= 0; k--) {
+          if (!keep.has(order[k])) {
+            map.delete(order[k]);
+            order.splice(k, 1);
+          }
+        }
+        for (const op of ops) {
+          const guid = op?.characterGuid;
+          if (!guid) continue;
+          if (op.visible === false) {
+            map.delete(guid);
+            const at = order.indexOf(guid);
+            if (at >= 0) order.splice(at, 1);
+            continue;
+          }
+          map.set(guid, snapshotPortraitStageState(op));
+          if (!order.includes(guid)) order.push(guid);
+        }
+      }
+      // 离开画面在本句仍可预览；下一步起从站场列表剔除（对齐运行时 Hide 槽位）。
+      if (i < replay.length - 1 && (step?.speakerGuid || step?.text)) {
+        applyPortraitLeaveScreenToStage(step, map, order);
+        applyPortraitOpLeaveScreenToStage(step, map, order);
+        const settings = dialogVisualCatalog();
+        const stage = catalog?.stage ?? { centerX: REF_W / 2, portraitScale: 1 };
+        const skins = catalog?.skins;
+        if (globalThis.PortraitMoveStage)
+          globalThis.PortraitMoveStage.applyMoveTriggersFromStep(step, map, settings, stage, skins);
+      }
+    }
+  }
+
+  function applyPortraitOpLeaveScreenToStage(step, map, order) {
+    for (const op of step?.portraitOps || []) {
+      if (parseInt(op?.portraitTrigger, 10) !== PORTRAIT_TRIGGER_LEAVE || !op.characterGuid) continue;
+      map.delete(op.characterGuid);
+      const at = order.indexOf(op.characterGuid);
+      if (at >= 0) order.splice(at, 1);
+    }
+  }
+
+  function snapshotPortraitStageState(op) {
+    return {
+      visible: op.visible !== false,
+      scale: op.scale,
+      flipX: op.flipX,
+      side: parseInt(op.side, 10) || 0,
+      offsetX: parseFloat(op.offsetX) || 0,
+      offsetY: parseFloat(op.offsetY) || 0,
+    };
+  }
+
+  /** 与 StorySequencePreviewHost.BuildPortraitStates 站场累积一致 */
+  function buildStagePortraitStateMap(act, stepIndex, replay = previewVisit(doc.acts.indexOf(act), stepIndex).replay) {
+    const map = new Map();
+    accumulateStagePortraitStates(act, replay, map);
+    return map;
+  }
+  function portraitLayoutStateChanged(before, after) {
+    if (!before || !after) return false;
+    return (
+      before.side !== after.side ||
+      before.offsetX !== after.offsetX ||
+      before.offsetY !== after.offsetY
+    );
+  }
+
+
+
+  function actBackgroundFadeCfg() {
+    const vis = dialogVisualCatalog();
+    const duration = Number(vis.actBackgroundFadeDuration);
+    return {
+      enabled: vis.actBackgroundFadeEnabled !== false,
+      duration: Number.isFinite(duration) ? Math.max(0, duration) : 0.35,
+    };
+  }
+
+  function ensureStageActFade() {
+    const el = $("#stageActFade");
+    if (!el) return null;
+    el.style.pointerEvents = "none";
+    return el;
+  }
+
+  function resetStageActFade() {
+    const el = $("#stageActFade");
+    if (!el) return;
+    el.style.opacity = "0";
+    el.style.pointerEvents = "none";
+  }
+
+  function fadeStageActOverlay(targetOpacity, durationSec) {
+    const overlay = ensureStageActFade();
+    if (!overlay) return Promise.resolve();
+    if (durationSec <= 0) {
+      overlay.style.opacity = String(targetOpacity);
+      return Promise.resolve();
+    }
+    const from = parseFloat(overlay.style.opacity || "0");
+    const start = performance.now();
+    const durMs = durationSec * 1000;
+    return new Promise((resolve) => {
+      const step = (now) => {
+        if (!playback) {
+          resetStageActFade();
+          resolve();
+          return;
+        }
+        const t = Math.min(1, (now - start) / durMs);
+        overlay.style.opacity = String(from + (targetOpacity - from) * t);
+        if (t < 1) requestAnimationFrame(step);
+        else resolve();
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+
+  async function previousPortraits(act, si, choice) {
+    const visit = previewVisit(doc.acts.indexOf(act), si);
+    if (visit.prevPortraits) return visit.prevPortraits;
+    const previous = visit.replay.at(-2);
+    return previous == null ? [] : (await fetchActPreview(act, previous, choice)).portraits || [];
+  }
+
+  async function applyPreviewToStage(
+    preview,
+    {
+      dialogText,
+      playPortraitTrigger = true,
+      retainPlayedMoveTriggers = false,
+      act,
+      stepIndex,
+      prevPortraits,
+    } = {},
+  ) {
+    clearPortraitTriggerChain();
+    const serial = ++stageRenderSerial;
+    lastStagePreview = preview;
+    warmPreviewMedia(preview);
+    const bg = $("#stageBg");
+    const mediaTasks = [];
+    const el = $("#stageEmotionBubble");
+    const bubble = emotionBubbleItem(preview);
+    const portraits = preview.portraits || [];
+    const target = emotionBubbleAnchorPortrait(preview);
+    if (!target || el.dataset.slotKey !== portraitSlotKey(target) || el.dataset.kind !== bubble?.name)
+      hideEmotionBubble();
+    if (target) {
+      mediaTasks.push(
+        applyImageMedia(
+          el,
+          bubble.textureGuid,
+          0,
+          emotionBubbleTextureRevision(bubble),
+        ),
+      );
+    }
+    if (preview.backgroundGuid) {
+      bg.style.display = "block";
+      mediaTasks.push(applyImageMedia(bg, preview.backgroundGuid, preview.backgroundFileId));
+    } else {
+      bg.style.display = "none";
+      mediaTasks.push(applyImageMedia(bg, "", 0));
+    }
+    mediaTasks.push(updatePortraits(portraits, preview.portraitAccessories));
+    await Promise.all(mediaTasks);
+    if (serial !== stageRenderSerial) return;
+    if (target) placeEmotionBubble(el, target, bubble);
+
+    const dialog = { ...(preview.dialog || {}) };
+    if (dialogText !== undefined) dialog.text = dialogText;
+    applyDialogLayout(preview.dialogLayout, dialog);
+    const triggerPreview = previewForStageTrigger(stepIndex);
+    const explicitTrigger =
+      parseInt(triggerPreview?.portraitTrigger ?? preview.portraitTrigger, 10) || 0;
+    const stepForEffects = act?.steps?.[stepIndex];
+    const playEffects =
+      playPortraitTrigger
+      && preview.dialog?.hasSpeech
+      && stepHasPortraitPlayEffects(stepForEffects);
+    const canLayoutMove =
+      explicitTrigger === 0 && !stepHasPerOpPortraitTrigger(stepForEffects);
+    if (act != null && stepIndex != null && stepIndex >= 0) {
+      playImplicitPortraitLayoutEffects(act, stepIndex, portraits, prevPortraits ?? [], {
+        allowLayoutMove: canLayoutMove,
+      });
+    }
+    if (playEffects) {
+      playChainedPortraitEffects(triggerPreview, stepForEffects);
+    } else if (
+      retainPlayedMoveTriggers
+      && stepForEffects
+      && stepHasPersistedMoveTrigger(stepForEffects)
+    ) {
+      snapPersistedMoveTriggersForStep(triggerPreview, stepForEffects);
+      refreshStageEmotionBubbleLayout();
+    }
+    return preview;
+  }
+
+
+  function soundMeta(guid) {
+    return (catalog?.sounds || []).find((s) => s.guid === guid) || null;
+  }
+
+  function characterMeta(guid) {
+    return (catalog?.characters || []).find((c) => c.guid === guid) || null;
+  }
+
+  function pickRandomClipIndex(guid) {
+    const meta = soundMeta(guid);
+    const count = Math.max(1, meta?.soundClipCount || 1);
+    return Math.floor(Math.random() * count);
+  }
+
+  async function playUiSoundOnce(soundGuid) {
+    if (!soundGuid) return;
+    const clip = pickRandomClipIndex(soundGuid);
+    const objectUrl = await ensureBgmObjectUrl(soundGuid, clip);
+    if (!objectUrl) return;
+    const meta = soundMeta(soundGuid);
+    const el = new Audio(objectUrl);
+    el.volume = meta?.soundVolume ?? 1;
+    el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
+    try {
+      await el.play();
+    } catch {
+      /* autoplay / 用户未交互 */
+    }
+  }
+
+  function stopDialogTypingSound() {
+    if (!dialogTyping.soundTimer) return;
+    clearInterval(dialogTyping.soundTimer);
+    dialogTyping.soundTimer = null;
+  }
+
+  function startDialogTypingSound(speakerGuid, charDurationSec, textLength) {
+    stopDialogTypingSound();
+    const ch = characterMeta(speakerGuid);
+    const soundGuid = ch?.dialogSoundGuid;
+    if (!soundGuid || !textLength) return;
+
+    const intervalSec = ch.dialogSoundInterval > 0 ? ch.dialogSoundInterval : 0.15;
+    const totalMs = textLength * charDurationSec * 1000;
+    const start = performance.now();
+    let lastPlayMs = -intervalSec * 1000;
+
+    dialogTyping.soundTimer = setInterval(() => {
+      if (!dialogTyping.isTyping) {
+        stopDialogTypingSound();
+        return;
+      }
+      const elapsed = performance.now() - start;
+      if (elapsed >= totalMs) {
+        stopDialogTypingSound();
+        return;
+      }
+      if (elapsed - lastPlayMs >= intervalSec * 1000) {
+        lastPlayMs = elapsed;
+        playUiSoundOnce(soundGuid);
+      }
+    }, 16);
+  }
+
+  function syncPlaybackTypingFlag() {
+    if (playback) playback.isTyping = dialogTyping.isTyping;
+  }
+
+  function pickBgmClipIndex(guid) {
+    const meta = soundMeta(guid);
+    const count = Math.max(1, meta?.soundClipCount || 1);
+    if (playback?.clipPick?.has(guid)) return playback.clipPick.get(guid);
+    const idx = Math.floor(Math.random() * count);
+    playback?.clipPick?.set(guid, idx);
+    return idx;
+  }
+
+
+  function stopStoryBgm() {
+    const el = stageBgm();
+    if (!el) return;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+  }
+
+  /** 与幕间黑屏时长对齐；自然结束前调用，结束后由 stopStoryBgm 收尾。 */
+  function fadeOutStoryBgm(durationSec, playbackSession) {
+    const el = stageBgm();
+    if (!el || !el.src || el.paused) return Promise.resolve();
+    if (durationSec <= 0) {
+      stopStoryBgm();
+      return Promise.resolve();
+    }
+    const fromVol = el.volume;
+    const start = performance.now();
+    const durMs = durationSec * 1000;
+    return new Promise((resolve) => {
+      const step = (now) => {
+        if (playbackSession && playback !== playbackSession) {
+          resolve();
+          return;
+        }
+        const t = Math.min(1, (now - start) / durMs);
+        el.volume = fromVol * (1 - t);
+        if (t < 1) {
+          requestAnimationFrame(step);
+          return;
+        }
+        if (playbackSession && playback !== playbackSession) {
+          resolve();
+          return;
+        }
+        stopStoryBgm();
+        resolve();
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  async function tryPlayStepBgm(bgmGuid) {
+    if (!playback || !bgmGuid || playback.currentBgmGuid === bgmGuid) return;
+    playback.currentBgmGuid = bgmGuid;
+    const meta = soundMeta(bgmGuid);
+    const el = stageBgm();
+    if (!el) return;
+    if (el.src && !el.paused) el.pause();
+    el.loop = !!meta?.soundLoop;
+    el.volume = meta?.soundVolume ?? 1;
+    el.playbackRate = meta?.soundPitch > 0 ? meta.soundPitch : 1;
+    const clip = pickBgmClipIndex(bgmGuid);
+    const objectUrl = await ensureBgmObjectUrl(bgmGuid, clip);
+    if (!playback || playback.currentBgmGuid !== bgmGuid) return;
+    if (!objectUrl) {
+      el.src = bgmUrl(bgmGuid);
+    } else {
+      el.src = objectUrl;
+    }
+    try {
+      await el.play();
+    } catch (e) {
+      console.warn("BGM 播放失败", e);
+    }
+  }
+
+  /** 在本幕 steps 顺序上，从 stepIndex 向前找最近一句显式设置了 bgmGuid 的步。 */
+  function findActBgmGuidAtOrBefore(act, stepIndex) {
+    const steps = act?.steps;
+    if (!steps?.length) return "";
+    const end = Math.max(0, Math.min(stepIndex, steps.length - 1));
+    for (let i = end; i >= 0; i--) {
+      const guid = (steps[i]?.bgmGuid || "").trim();
+      if (guid) return guid;
+    }
+    return "";
+  }
+
+  /**
+   * 本句显式 BGM；空则延续本次播放会话内已播曲目。
+   * 若会话尚无 BGM（例如从幕中某句点开播放），仅在本幕步序内向前回填，不按剧情图最短路径跨分支推断。
+   */
+  async function applyPlaybackStepBgm(step) {
+    if (!playback) return;
+    const act = doc.acts?.[playback.actIndex];
+    let guid = (step?.bgmGuid || "").trim();
+    if (!guid) {
+      if (playback.currentBgmGuid) return;
+      guid = findActBgmGuidAtOrBefore(act, playback.stepIndex);
+    }
+    if (!guid) return;
+    await tryPlayStepBgm(guid);
+  }
+
+  function setPlaybackHint(text) {
+    const el = $("#playbackHint");
+    if (!el) return;
+    if (!text) {
+      el.textContent = "";
+      el.classList.add("hidden");
+      return;
+    }
+    el.textContent = text;
+    el.classList.remove("hidden");
+  }
+
+  function setAdvancePrompt(visible) {
+    const el = $("#stageAdvance");
+    if (!el) return;
+    el.classList.toggle("hidden", !visible);
+    el.setAttribute("aria-hidden", visible ? "false" : "true");
+  }
+
+  function clearStageDialogText() {
+    const nameEl = $("#stageName");
+    const textEl = $("#stageText");
+    if (nameEl) nameEl.textContent = "";
+    if (textEl) textEl.textContent = "";
+    dialogTyping.fullText = "";
+    if (playback) playback.fullText = "";
+  }
+
+  function tryShowAdvancePromptAfterText() {
+    if (!playback?.awaitingAdvance || dialogTyping.isTyping) return;
+    const full = dialogTyping.fullText ?? playback?.fullText ?? "";
+    if (!full.trim()) return;
+    setAdvancePrompt(true);
+  }
+
+  function notifyTypingSettled() {
+    window.StoryRecording?.onTypingSettled?.();
+  }
+
+  function stopTyping() {
+    if (dialogTyping.timer) {
+      clearInterval(dialogTyping.timer);
+      dialogTyping.timer = null;
+    }
+    if (playback?.typingTimer) {
+      clearInterval(playback.typingTimer);
+      playback.typingTimer = null;
+    }
+    stopDialogTypingSound();
+    dialogTyping.isTyping = false;
+    syncPlaybackTypingFlag();
+    if (playback) notifyTypingSettled();
+  }
+
+  function finishTyping() {
+    const full = dialogTyping.fullText ?? playback?.fullText ?? "";
+    if (dialogTyping.isTyping) {
+      stopTyping();
+      const textEl = $("#stageText");
+      textEl.textContent = full;
+    }
+    tryShowAdvancePromptAfterText();
+  }
+
+  function startTyping(fullText, speakerGuid = "") {
+    stopTyping();
+    const textEl = $("#stageText");
+    dialogTyping.fullText = fullText || "";
+    dialogTyping.speakerGuid = speakerGuid || "";
+    if (playback) playback.fullText = dialogTyping.fullText;
+    const initial = dialogTyping.fullText;
+    setAdvancePrompt(false);
+    if (!initial) {
+      textEl.textContent = "";
+      dialogTyping.isTyping = false;
+      syncPlaybackTypingFlag();
+      if (playback) notifyTypingSettled();
+      tryShowAdvancePromptAfterText();
+      return;
+    }
+    const duration = catalog?.dialogCharDuration > 0 ? catalog.dialogCharDuration : 0.03;
+    let i = 0;
+    dialogTyping.isTyping = true;
+    syncPlaybackTypingFlag();
+    textEl.textContent = "";
+    if (playback) startDialogTypingSound(dialogTyping.speakerGuid, duration, initial.length);
+    const tick = () => {
+      const line = dialogTyping.fullText || playback?.fullText || "";
+      i += 1;
+      textEl.textContent = line.slice(0, i);
+      if (i >= line.length) {
+        stopTyping();
+        tryShowAdvancePromptAfterText();
+      }
+    };
+    dialogTyping.timer = setInterval(tick, duration * 1000);
+    if (playback) playback.typingTimer = dialogTyping.timer;
+  }
+
+  /** preferActIndex：播放跳转时优先在当前幕解析，避免不同幕重复 id 命中更早的幕。 */
+  function findStepById(stepId, preferActIndex = -1) {
+    const acts = doc?.acts || [];
+    const searchInAct = (a) => {
+      const steps = acts[a]?.steps || [];
+      for (let s = 0; s < steps.length; s++) {
+        if (steps[s]?.id === stepId) return { actIndex: a, stepIndex: s, step: steps[s] };
+      }
+      return null;
+    };
+    if (preferActIndex >= 0) {
+      const hit = searchInAct(preferActIndex);
+      if (hit) return hit;
+    }
+    for (let a = 0; a < acts.length; a++) {
+      if (a === preferActIndex) continue;
+      const hit = searchInAct(a);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /** 幕间黑屏期间：换幕背景、清空立绘与对白（对齐 StoryPlayer EnterActRoutine whileBlack）。 */
+  async function applyPlaybackActWhileBlack(actIndex, stepIndex) {
+    const act = doc.acts?.[actIndex];
+    if (!act?.steps?.length) return;
+    playback.actIndex = actIndex;
+    playback.stepIndex = Math.max(0, Math.min(stepIndex, act.steps.length - 1));
+    // 换幕只重置站场。保留上一句路径，让 playPlaybackStep 继承实际选项分支的饰品。
+    stageRenderSerial++;
+    hideEmotionBubble();
+    clearPortraitTriggerChain();
+    clearStageDialogText();
+    setAdvancePrompt(false);
+    $("#stageChoices").classList.remove("playable");
+    updateChoices([], null, -1, { instant: true });
+
+    const visit = canonicalVisit(actIndex, playback.stepIndex);
+    const preview = await fetchActPreview(act, playback.stepIndex, -1, visit);
+    const bg = $("#stageBg");
+    if (preview.backgroundGuid) {
+      bg.style.display = "block";
+      await applyImageMedia(bg, preview.backgroundGuid, preview.backgroundFileId);
+    } else {
+      bg.style.display = "none";
+      await applyImageMedia(bg, "", 0);
+    }
+    await updatePortraits([], []);
+    hideEmotionBubble();
+    lastStagePreview = { ...preview, portraits: [], portraitAccessories: [] };
+  }
+
+  async function enterPlaybackAct(actIndex, stepIndex) {
+    const session = playback;
+    if (!session) return;
+    const act = doc.acts?.[actIndex];
+    if (!act?.steps?.length) {
+      await finishPlaybackNaturally();
+      return;
+    }
+
+    const fadeCfg = actBackgroundFadeCfg();
+    const fadeOut = !playback.firstActEnter;
+    playback.firstActEnter = false;
+    setAdvancePrompt(false);
+    stopTyping();
+
+    if (fadeCfg.enabled && fadeCfg.duration > 0) {
+      if (fadeOut) {
+        await fadeStageActOverlay(1, fadeCfg.duration);
+        if (playback !== session) return;
+      } else {
+        const overlay = ensureStageActFade();
+        if (overlay) overlay.style.opacity = "1";
+      }
+    }
+
+    await applyPlaybackActWhileBlack(actIndex, stepIndex);
+    if (playback !== session) return;
+
+    if (fadeCfg.enabled && fadeCfg.duration > 0) {
+      await fadeStageActOverlay(0, fadeCfg.duration);
+      if (playback !== session) return;
+    }
+
+    await playPlaybackStep();
+  }
+
+  async function playPlaybackStep(refresh = false) {
+    if (!playback) return;
+    const serial = ++playbackStepSerial;
+    stageRenderSerial++;
+    hideEmotionBubble();
+    const act = doc.acts[playback.actIndex];
+    const step = act?.steps?.[playback.stepIndex];
+    if (!step) {
+      await finishPlaybackNaturally();
+      return;
+    }
+
+    if (
+      !refresh &&
+      isStepHeldForActEndLooseGate(act, playback.actIndex, playback.stepIndex)
+    ) {
+      const offered = await offerActEndLooseGateIfNeeded();
+      if (offered) return;
+      await advancePlaybackLinear();
+      return;
+    }
+
+
+
+    if (!refresh) {
+      const gateKey = looseGateStorageKey(playback.actIndex, playback.stepIndex);
+      playback.shownLooseGates ||= new Set();
+      if (
+        !playback.shownLooseGates.has(gateKey) &&
+        shouldOfferLooseGateBefore(act, playback.stepIndex)
+      ) {
+        playback.shownLooseGates.add(gateKey);
+        const offered = await showPlaybackLooseChoices({ stepIndex: playback.stepIndex, atEnd: false });
+        if (offered) return;
+        playback.shownLooseGates.delete(gateKey);
+      }
+    }
+
+    const { actIndex: a, stepIndex: s, visit: prev } = playback;
+    if (!refresh || !prev) {
+      playback.visit = prev ? {
+        a, s,
+        before: StoryAccessories.apply(prev.before, doc.acts[prev.a]?.steps?.[prev.s], prev.a, prev.s),
+        replay: prev.a === a ? [...prev.replay, s] : [s],
+        prevPortraits: prev.a === a ? lastStagePreview?.portraits || [] : [],
+      } : canonicalVisit(a, s);
+    }
+
+    playback.waitingChoice = false;
+    playback.awaitingAdvance = false;
+    playback.ignoreAdvanceFrame = false;
+    setAdvancePrompt(false);
+    $("#stageChoices").classList.remove("playable");
+    updateChoices([], null, -1, { instant: true });
+
+    await applyPlaybackStepBgm(step);
+    if (serial !== playbackStepSerial) return;
+    const previewVisitForStage = visitWithLooseBranchPortraits(playback.visit, a, playback.stepIndex);
+    const preview = await fetchActPreview(act, playback.stepIndex, -1, previewVisitForStage);
+    if (serial !== playbackStepSerial) return;
+    const display = preview.dialog?.text ?? (step.text || step.displayText || "");
+
+    const prevPortraits = await previousPortraits(act, playback.stepIndex, -1);
+    if (serial !== playbackStepSerial) return;
+    if (step.speakerGuid || display) {
+      await applyPreviewToStage(preview, {
+        dialogText: "",
+        act,
+        stepIndex: playback.stepIndex,
+        prevPortraits,
+      });
+      if (serial !== playbackStepSerial) return;
+      startTyping(display, step.speakerGuid || preview.speakerGuid || "");
+      playback.lastPlayedStepIndex = playback.stepIndex;
+      syncEditorToPlaybackStep();
+      playback.awaitingAdvance = true;
+      notifyTypingSettled();
+      tryShowAdvancePromptAfterText();
+      if (!display && step.choices?.length) {
+        playback.awaitingAdvance = false;
+        setAdvancePrompt(false);
+        if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
+        await showPlaybackChoices();
+      }
+    } else if (step.choices?.length) {
+      playback.lastPlayedStepIndex = playback.stepIndex;
+      await applyPreviewToStage(preview, {
+        act,
+        stepIndex: playback.stepIndex,
+        prevPortraits,
+      });
+      syncEditorToPlaybackStep();
+      if (serial !== playbackStepSerial) return;
+      if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
+      await showPlaybackChoices();
+    } else {
+      playback.lastPlayedStepIndex = playback.stepIndex;
+      await applyPreviewToStage(preview, {
+        act,
+        stepIndex: playback.stepIndex,
+        prevPortraits,
+      });
+      syncEditorToPlaybackStep();
+      if (serial === playbackStepSerial) await advancePlaybackLinear();
+    }
+  }
+
+  async function showPlaybackLooseChoices({ stepIndex, atEnd }) {
+    if (!playback) return false;
+    const serial = playbackStepSerial;
+    const act = doc.acts[playback.actIndex];
+    const entries = atEnd ? looseChoicesAtActEnd(act) : looseChoicesBeforeStepIndex(act, stepIndex);
+    if (!entries.length) return false;
+    playback.shownLooseGates ||= new Set();
+    playback.shownLooseGates.add(
+      atEnd ? looseEndGateStorageKey(playback.actIndex) : looseGateStorageKey(playback.actIndex, stepIndex)
+    );
+    playback.looseBeforeStepIndex = atEnd ? -1 : stepIndex;
+    playback.looseAtEnd = !!atEnd;
+    if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(null, entries[0])) return true;
+    playback.waitingChoice = true;
+    playback.awaitingAdvance = false;
+    setAdvancePrompt(false);
+
+    const previewStepIdx = looseGateStagePreviewStepIndex(act, stepIndex, atEnd);
+    const visit = looseGatePreviewVisit(act, previewStepIdx);
+    const preview = previewKeepingLooseGatePortraits(
+      await fetchActPreview(act, previewStepIdx, -1, visit),
+      previewStepIdx,
+    );
+    if (serial !== playbackStepSerial) return false;
+    const prevPortraits = await previousPortraits(act, previewStepIdx, -1);
+    if (serial !== playbackStepSerial) return false;
+
+    let dialogText = "";
+    if (atEnd || stepIndex > 0) dialogText = preview.dialog?.text ?? "";
+    stopTyping();
+
+    await applyPreviewToStage(preview, {
+      dialogText,
+      playPortraitTrigger: false,
+      act,
+      stepIndex: previewStepIdx,
+      prevPortraits,
+    });
+    if (serial !== playbackStepSerial) return false;
+
+    const { layout, models } = buildLooseChoiceStagePayload(act, entries, -1);
+    await updateChoices(layout, models, -1, { forceEnter: true, loosePlayback: true });
+    $("#stageChoices").classList.add("playable");
+    syncEditorToPlaybackStep();
+    return true;
+  }
+
+  function finishPlaybackLooseChoicePick(targetStepId, looseIndex = -1) {
+    const gateStep = playback.looseBeforeStepIndex;
+    const atEnd = playback.looseAtEnd;
+    const pendingJump = playback.pendingAfterLooseGateStepId || "";
+    const act = doc.acts?.[playback?.actIndex];
+    playback.looseBeforeStepIndex = -1;
+    playback.looseAtEnd = false;
+    playback.waitingChoice = false;
+    playback.pendingAfterLooseGateStepId = "";
+    let resolvedTarget = (targetStepId || "").trim();
+    if (act) {
+      if (looseIndex >= 0) resolvedTarget = resolveLooseChoicePlaybackTarget(act, looseIndex, targetStepId);
+      else if (!resolvedTarget && atEnd) resolvedTarget = firstEndLooseTailStepId(act);
+    }
+    const looseJump = { fromLooseChoice: true };
+    if (resolvedTarget) {
+      if (gateStep >= 0) playback.pendingPortraitGateStepIndex = gateStep;
+      else if (atEnd) {
+        const lp = playback.lastPlayedStepIndex ?? -1;
+        if (lp >= 0) playback.pendingPortraitGateStepIndex = lp;
+      }
+      jumpPlaybackOrNext(resolvedTarget, looseJump);
+      return;
+    }
+    if (atEnd && pendingJump) {
+      jumpPlaybackOrNext(pendingJump, looseJump);
+      return;
+    }
+    if (atEnd) {
+      const nextAct = playback.actIndex + 1;
+      if (doc.acts?.[nextAct]) enterPlaybackAct(nextAct, 0);
+      else finishPlaybackNaturally();
+      return;
+    }
+    if (!atEnd && gateStep >= 0) {
+      if ((playback.lastPlayedStepIndex ?? -1) !== gateStep) {
+        playback.stepIndex = gateStep;
+        playPlaybackStep();
+      } else {
+        void advancePlaybackLinear();
+      }
+      return;
+    }
+    void advancePlaybackLinear();
+  }
+
+  async function showPlaybackChoices() {
+    if (!playback) return;
+    playback.looseBeforeStepIndex = -1;
+    playback.looseAtEnd = false;
+    const serial = playbackStepSerial;
+    const act = doc.acts[playback.actIndex];
+    const step = act?.steps?.[playback.stepIndex];
+    if (!step?.choices?.length) return;
+    playback.waitingChoice = true;
+    playback.awaitingAdvance = false;
+    setAdvancePrompt(false);
+    const preview = await fetchActPreview(act, playback.stepIndex, 0);
+    if (serial !== playbackStepSerial) return;
+    const prevPortraits = await previousPortraits(act, playback.stepIndex, 0);
+    if (serial !== playbackStepSerial) return;
+    await applyPreviewToStage(preview, {
+      dialogText: playback.fullText ?? preview.dialog?.text ?? "",
+      playPortraitTrigger: false,
+      retainPlayedMoveTriggers: stepHasPersistedMoveTrigger(step),
+      act,
+      stepIndex: playback.stepIndex,
+      prevPortraits,
+    });
+    if (serial !== playbackStepSerial) return;
+    await updateChoices(preview.showChoices ? preview.choices || [] : [], step.choices, -1, {
+      forceEnter: true,
+    });
+    $("#stageChoices").classList.add("playable");
+  }
+
+  async function advancePlaybackLinear() {
+    if (!playback) return;
+    const act = doc.acts[playback.actIndex];
+    if (!act?.steps) {
+      await finishPlaybackNaturally();
+      return;
+    }
+    const links = actStoryLinks(act);
+    let next = playback.stepIndex + 1;
+    while (
+      next < act.steps.length &&
+      (links.nested[next] || isStepHeldForActEndLooseGate(act, playback.actIndex, next))
+    ) {
+      next++;
+    }
+    if (next < act.steps.length) {
+      playback.stepIndex = next;
+      await playPlaybackStep();
+      return;
+    }
+    playback.shownLooseGates ||= new Set();
+    const endKey = looseEndGateStorageKey(playback.actIndex);
+    if (!playback.shownLooseGates.has(endKey) && looseChoicesAtActEnd(act).length) {
+      await showPlaybackLooseChoices({ stepIndex: -1, atEnd: true });
+      return;
+    }
+    const nextAct = playback.actIndex + 1;
+    if (doc.acts?.[nextAct]) {
+      await enterPlaybackAct(nextAct, 0);
+      return;
+    }
+    await finishPlaybackNaturally();
+  }
+
+  /** 主线上 next 指到更早的步骤多为拖拽接龙接反，按顺序播放避免死循环。 */
+  function shouldIgnoreMainlineBackwardJump(steps, fromIndex, toIndex) {
+    if (fromIndex < 0 || toIndex < 0 || toIndex >= fromIndex || !steps?.length) return false;
+    const act = doc?.acts?.[playback?.actIndex];
+    const links = act ? actStoryLinks(act) : buildStoryTreeLinks(steps);
+    if (links.nested[toIndex]) return false;
+    return !links.nested[fromIndex] && !links.nested[toIndex];
+  }
+
+  function jumpPlaybackOrNext(stepId, opts = {}) {
+    if (!playback) return;
+    if (stepId) {
+      const found = findStepById(stepId, playback.actIndex);
+      if (found) {
+        if (found.actIndex !== playback.actIndex) enterPlaybackAct(found.actIndex, found.stepIndex);
+        else if (
+          isStepHeldForActEndLooseGate(
+            doc.acts[found.actIndex],
+            found.actIndex,
+            found.stepIndex
+          )
+        ) {
+          playback.pendingAfterLooseGateStepId = stepId;
+          void offerActEndLooseGateIfNeeded();
+          return;
+        } else if (
+          !opts.fromLooseChoice &&
+          shouldIgnoreMainlineBackwardJump(
+            doc.acts[found.actIndex]?.steps,
+            playback.stepIndex,
+            found.stepIndex
+          )
+        ) {
+          console.warn(
+            "[StorySequenceWeb] 忽略主线上回跳 nextStepId:",
+            stepId,
+            "（改为顺序播放）"
+          );
+          void advancePlaybackLinear();
+        } else {
+          playback.stepIndex = found.stepIndex;
+          void playPlaybackStep();
+        }
+        return;
+      }
+      console.warn("[StorySequenceWeb] 找不到步骤 id:", stepId);
+    }
+    void advancePlaybackLinear();
+  }
+
+  function advancePlaybackFromCurrent() {
+    if (!playback) return;
+    const act = doc.acts[playback.actIndex];
+    const step = act?.steps?.[playback.stepIndex];
+    if (!step) {
+      void advancePlaybackLinear();
+      return;
+    }
+    if (step.choices?.length) {
+      if (tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
+      void showPlaybackChoices();
+      return;
+    }
+    jumpPlaybackOrNext(step.nextStepId || "");
+  }
+
+  /** 网页播放 + 按住 Ctrl：自动选第一项（不播选项点选动画）。 */
+  function tryCtrlSkipAutoPickFirstChoice(stepChoice, looseEntry) {
+    if (!playback || !isPlaybackCtrlHeld() || playback.looseChoicePicking) return false;
+    playback.looseChoicePicking = false;
+    $("#stageChoices")?.classList.remove("playable");
+    void updateChoices([], null, -1, { instant: true });
+    if (looseEntry) {
+      finishPlaybackLooseChoicePick(looseEntry.choice?.targetStepId || "", looseEntry.looseIndex);
+      return true;
+    }
+    if (!stepChoice) return false;
+    finishPlaybackStepChoicePick(stepChoice);
+    return true;
+  }
+
+  function tryCtrlSkipAutoPickWaitingChoice() {
+    if (!playback?.waitingChoice || !isPlaybackCtrlHeld()) return false;
+    const act = doc.acts?.[playback.actIndex];
+    if (!act) return false;
+    if (playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd) {
+      const entries = playback.looseAtEnd
+        ? looseChoicesAtActEnd(act)
+        : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
+      return entries.length ? tryCtrlSkipAutoPickFirstChoice(null, entries[0]) : false;
+    }
+    const step = act.steps?.[playback.stepIndex];
+    const first = step?.choices?.[0];
+    return first ? tryCtrlSkipAutoPickFirstChoice(first) : false;
+  }
+
+  function ctrlFastSkipIntervalSec() {
+    const vis = dialogVisualCatalog();
+    const v = Number(vis.ctrlFastSkipInterval);
+    if (Number.isFinite(v) && v >= 0.01) return v;
+    return 0.1;
+  }
+
+  function isPlaybackCtrlHeld() {
+    return playbackCtrlModifier;
+  }
+
+  function bindPlaybackCtrlSkipModifierTracking() {
+    if (playbackCtrlSkipModifierBound) return;
+    playbackCtrlSkipModifierBound = true;
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Control") playbackCtrlModifier = true;
+      },
+      true
+    );
+    window.addEventListener(
+      "keyup",
+      (e) => {
+        if (e.key === "Control") playbackCtrlModifier = false;
+      },
+      true
+    );
+    window.addEventListener("blur", () => {
+      playbackCtrlModifier = false;
+    });
+  }
+
+  function stopPlaybackCtrlSkipLoop() {
+    if (playbackCtrlSkipRaf != null) {
+      cancelAnimationFrame(playbackCtrlSkipRaf);
+      playbackCtrlSkipRaf = null;
+    }
+    playbackCtrlSkipTimer = 0;
+    playbackCtrlSkipLastTs = 0;
+  }
+
+  function startPlaybackCtrlSkipLoop() {
+    stopPlaybackCtrlSkipLoop();
+    bindPlaybackCtrlSkipModifierTracking();
+    playbackCtrlSkipLastTs = performance.now();
+    const tick = (now) => {
+      if (!playback) {
+        stopPlaybackCtrlSkipLoop();
+        return;
+      }
+      const dt = Math.max(0, (now - playbackCtrlSkipLastTs) / 1000);
+      playbackCtrlSkipLastTs = now;
+      tickPlaybackCtrlFastSkip(dt);
+      playbackCtrlSkipRaf = requestAnimationFrame(tick);
+    };
+    playbackCtrlSkipRaf = requestAnimationFrame(tick);
+  }
+
+  /** 按住 Ctrl：按视觉设置间隔推进（先打完字再下一句；遇选项自动选第一项）。 */
+  function tickPlaybackCtrlFastSkip(dt) {
+    if (!isPlaybackCtrlHeld()) {
+      playbackCtrlSkipTimer = 0;
+      return;
+    }
+    if (playback.looseChoicePicking) return;
+
+    const interval = ctrlFastSkipIntervalSec();
+    playbackCtrlSkipTimer += dt;
+    if (playbackCtrlSkipTimer < interval) return;
+    playbackCtrlSkipTimer -= interval;
+
+    if (playback.waitingChoice) {
+      tryCtrlSkipAutoPickWaitingChoice();
+      return;
+    }
+    if (!playback.awaitingAdvance) return;
+
+    if (dialogTyping.isTyping) finishTyping();
+    else advancePlaybackFromCurrent();
+  }
+
+  function onPlaybackPointer() {
+    if (!playback || playback.waitingChoice || playback.looseChoicePicking) return;
+    if (isPlaybackCtrlHeld()) return;
+    if (playback.ignoreAdvanceFrame) {
+      playback.ignoreAdvanceFrame = false;
+      return;
+    }
+    if (dialogTyping.isTyping) {
+      finishTyping();
+      return;
+    }
+    if (playback.awaitingAdvance) advancePlaybackFromCurrent();
+  }
+
+  function onStageClick() {
+    if (playback) {
+      onPlaybackPointer();
+      return;
+    }
+    if (dialogTyping.isTyping) finishTyping();
+  }
+
+
+  async function startPlayback(opts = {}) {
+    if (!doc?.acts?.length) return;
+    if (playback) {
+      if (!opts.fromRecording) {
+        stopPlayback(true);
+        return;
+      }
+    }
+    const { actIndex: startAct, stepIndex: startStep } = playbackStartPosition();
+    finishTyping();
+    stopStoryBgm();
+    playback = {
+      actIndex: startAct,
+      stepIndex: startStep,
+      shownLooseGates: new Set(),
+      lastPlayedStepIndex: -1,
+      pendingPortraitGateStepIndex: -1,
+      looseBeforeStepIndex: -1,
+      looseAtEnd: false,
+      looseChoicePicking: false,
+      pendingAfterLooseGateStepId: "",
+      waitingChoice: false,
+      awaitingAdvance: false,
+      currentBgmGuid: "",
+      isTyping: false,
+      ignoreAdvanceFrame: false,
+      typingTimer: null,
+      clipPick: new Map(),
+      firstActEnter: true,
+      recordingAutoAdvance: opts.recordingAutoAdvance === true,
+    };
+    document.body.classList.add("playback-active");
+    updateActActionButtons();
+
+
+    $("#stage")?.focus();
+    startPlaybackCtrlSkipLoop();
+    await enterPlaybackAct(startAct, startStep);
+  }
+
+  /** 剧情自然播完：黑屏淡出后再结束（复用幕间过渡开关与时长）。 */
+  async function finishPlaybackNaturally() {
+    if (!playback || playback.finishing) return;
+    playback.finishing = true;
+    const session = playback;
+    const fadeCfg = actBackgroundFadeCfg();
+    if (fadeCfg.enabled && fadeCfg.duration > 0) {
+      await Promise.all([
+        fadeStageActOverlay(1, fadeCfg.duration),
+        fadeOutStoryBgm(fadeCfg.duration, session),
+      ]);
+      if (playback !== session) return;
+    }
+    stopPlayback(false);
+  }
+
+  function stopPlayback(restoreEditorPreview, stopOpts = {}) {
+    if (!playback) return;
+    const recordingActive = window.StoryRecording?.isActive?.();
+    const naturalStoryEnd = recordingActive && restoreEditorPreview === false;
+    playbackStepSerial++;
+    stageRenderSerial++;
+    hideEmotionBubble();
+    clearTimeout(playbackLiveTimer);
+    playbackLiveTimer = null;
+    stopPlaybackCtrlSkipLoop();
+    playbackCtrlModifier = false;
+    clearTimeout(choiceAdvanceTimer);
+    choiceAdvanceTimer = null;
+    stopTyping();
+    stopStoryBgm();
+    if (!naturalStoryEnd) resetStageActFade();
+    playback = null;
+    document.body.classList.remove("playback-active");
+    updateActActionButtons();
+    $("#stageChoices")?.classList.remove("playable");
+    setAdvancePrompt(false);
+    setPlaybackHint("");
+
+
+    updateChoices([], null, -1, { instant: true });
+
+
+  }
+
+  async function updateChoices(choices, choiceModels, choiceStepIndex = -1, opts = {}) {
+    const host = $("#stageChoices");
+    const list = choices || [];
+    const instant = opts.instant === true;
+
+    if (list.length === 0) {
+      if (host.children.length > 0 && !instant && choiceAnimCfg().enabled) {
+        host.classList.remove("playable");
+        try {
+          if (choiceExitPromise) await choiceExitPromise;
+          choiceExitPromise = playChoicesExit(host);
+          await choiceExitPromise;
+        } finally {
+          choiceExitPromise = null;
+          while (host.firstChild) host.removeChild(host.firstChild);
+          host.style.display = "none";
+          lastChoicesVisible = false;
+          lastChoicesRenderKey = "";
+        }
+        opts.onHidden?.();
+        return;
+      }
+      [...host.children].forEach((el) => cancelChoiceAnim(el));
+      while (host.firstChild) host.removeChild(host.firstChild);
+      host.style.display = "none";
+      lastChoicesVisible = false;
+      lastChoicesRenderKey = "";
+      opts.onHidden?.();
+      return;
+    }
+
+    if (choiceExitPromise) {
+      await choiceExitPromise;
+      choiceExitPromise = null;
+    }
+
+    const cfg = choiceAnimCfg();
+    const renderKey = choicesRenderKey(list);
+    const shouldEnterAnim =
+      !instant &&
+      cfg.enabled &&
+      (opts.forceEnter === true || !lastChoicesVisible || renderKey !== lastChoicesRenderKey);
+
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      const choiceIndex = c.index ?? i;
+      let el = host.children[i];
+      if (!el || !el.classList.contains("choice-btn")) {
+        el = document.createElement("div");
+        el.className = "choice-btn";
+        host.appendChild(el);
+      }
+      cancelChoiceAnim(el);
+      el.className = "choice-btn" + (c.highlighted ? " hi" : "");
+      el.textContent = c.text || "";
+      el.style.left = `${c.left}px`;
+      el.style.top = `${c.top}px`;
+      el.style.width = `${c.width}px`;
+      el.style.height = `${c.height}px`;
+      el.style.fontSize = `${c.fontSize}px`;
+      if (shouldEnterAnim) {
+        el.style.opacity = "0";
+        el.style.transform = cfg.lift > 0 ? `translateY(${cfg.lift}px)` : "";
+      } else {
+        el.style.opacity = "";
+        el.style.transform = "";
+      }
+      el.onclick = null;
+      el.onmouseenter = null;
+      el.onmouseleave = null;
+      if (playback && choiceModels?.[i]) {
+        const model = choiceModels[i];
+        const playConfirm = bindChoiceBtnSounds(el, { host, index: i, choices: list });
+        el.onclick = (ev) => {
+          ev.stopPropagation();
+          if (!playback?.waitingChoice) return;
+          playConfirm();
+          playback.ignoreAdvanceFrame = true;
+          playback.looseChoicePicking = true;
+          host.classList.remove("playable");
+          playChoiceSelectedExit(host, el, () => {
+            const loosePick =
+              opts.loosePlayback ||
+              playback.looseBeforeStepIndex >= 0 ||
+              playback.looseAtEnd;
+            playback.looseChoicePicking = false;
+            if (loosePick) {
+              finishPlaybackLooseChoicePick(model.targetStepId || "", model.looseIndex ?? -1);
+            } else {
+              finishPlaybackStepChoicePick(model);
+            }
+          });
+        };
+
+
+      }
+    }
+
+    while (host.children.length > list.length) {
+      const el = host.lastChild;
+      cancelChoiceAnim(el);
+      host.removeChild(el);
+    }
+    host.style.display = "block";
+    if (shouldEnterAnim) scheduleChoicesEnter(host);
+    else if (instant || !cfg.enabled) {
+      [...host.children].forEach((el) => {
+        el.style.opacity = "";
+        el.style.transform = "";
+      });
+    }
+    lastChoicesVisible = true;
+    lastChoicesRenderKey = renderKey;
+  }
+
+  function stageImage(className) {
+    const img = document.createElement("img");
+    img.className = className;
+    img.alt = "";
+    img.draggable = false;
+    img.decoding = "async";
+    return img;
+  }
+
+  function updateSlotAccessories(slot, portrait, entries, mediaTasks) {
+    // 偏移/边长用舞台单位 × stageScale。Node 槽位已通过 transform 缩放原图，
+    // 因此在它的局部坐标里要除掉这层缩放。镜像和演出均由槽位统一处理。
+    const scale = (portrait.stageScale || 1) / portraitNativeScale(portrait);
+    let childIndex = 1; // 首个子元素是立绘本身，其后按本句顺序叠放饰品。
+    for (const entry of entries || []) {
+      if (!entry?.characterGuid || entry.characterGuid !== portrait.characterGuid) continue;
+      const item = portraitAccessoryItem(entry);
+      if (!item?.textureGuid) continue;
+      let img = slot.children[childIndex++];
+      if (!img || img.dataset.textureGuid !== item.textureGuid) {
+        const fresh = stageImage("stage-portrait-accessory");
+        fresh.hidden = true;
+        fresh.dataset.textureGuid = item.textureGuid;
+        if (img) img.replaceWith(fresh);
+        else slot.appendChild(fresh);
+        img = fresh;
+      }
+      img.dataset.accessoryId = item.id;
+      img.dataset.instanceId = entry.instanceId || "";
+      img.style.left = `calc(50% + ${(entry.offsetX || 0) * scale}px)`;
+      img.style.top = `${-(entry.offsetY || 0) * scale}px`;
+      img.style.setProperty("--accessory-size", `${(item.size > 0 ? item.size : 96) * scale}px`);
+      mediaTasks.push(applyImageMedia(img, item.textureGuid, 0).then(() => {
+        img.classList.toggle("tall", img.naturalHeight > img.naturalWidth);
+        img.hidden = !img.naturalWidth;
+      }));
+    }
+    while (slot.children.length > childIndex) slot.lastElementChild.remove();
+  }
+
+  async function updatePortraits(portraits, accessories) {
+    const host = $("#stagePortraits");
+    const mediaTasks = [];
+    const activeSlots = new Set();
+
+    for (const p of portraits || []) {
+      const slotKey = portraitSlotKey(p);
+      if (!slotKey) continue;
+      activeSlots.add(slotKey);
+      let slot = stagePortraitSlot(slotKey);
+      if (!slot) {
+        slot = document.createElement("div");
+        slot.className = "stage-portrait";
+        slot.dataset.slotKey = slotKey;
+        slot.appendChild(stageImage("stage-portrait-sprite"));
+      }
+      // append 同时把已存在的整个角色组移动到本次预览的绘制顺序。
+      host.appendChild(slot);
+      applyPortraitStyles(slot, p);
+      const sprite = slot.firstElementChild;
+      mediaTasks.push(applyImageMedia(sprite, p.spriteGuid, p.spriteFileId).then(() => {
+        if (sprite.naturalWidth && sprite.dataset.mediaKey) slot.dataset.mediaKey = sprite.dataset.mediaKey;
+        else delete slot.dataset.mediaKey;
+      }));
+      updateSlotAccessories(slot, p, accessories, mediaTasks);
+    }
+    host.querySelectorAll(".stage-portrait").forEach(slot => {
+      if (activeSlots.has(slot.dataset.slotKey)) return;
+      stopAllPortraitAnims(slot.dataset.slotKey);
+      slot.remove();
+    });
+    await Promise.all(mediaTasks);
+  }
+
+
+  function bindStageInteraction() {
+    const stage = $("#stage");
+    const stageBg = $("#stageBg");
+    if (!stage) return;
+    if (stageBg) stageBg.draggable = false;
+    if (stage.dataset.interactionBound) return;
+    stage.dataset.interactionBound = "1";
+    stage.addEventListener("dragstart", (e) => e.preventDefault());
+    stage.addEventListener("selectstart", (e) => e.preventDefault());
+    stage.addEventListener("click", () => onStageClick());
+  }
+
+    const editGeneration = 0;
+    let playbackLiveTimer, choiceAdvanceTimer;
+    const dialogVisualCatalog = () => catalog.dialogVisualSettings;
+    const previewLanguage = () => lang;
+    const resolveLanguage = () => "";
+    const portraitTop = img => portraitTops[img.dataset.mediaKey] || [0.5, 1];
+    const previewForStageTrigger = () => lastStagePreview;
+    const playbackStartPosition = () => ({ actIndex: 0, stepIndex: 0 });
+    const syncEditorToPlaybackStep = () => {};
+    const mediaUrlStable = (guid, fileId) => media[mediaKey(guid, fileId)];
+    const ensureBgmObjectUrl = (guid, clip) => media[guid + ":" + clip];
+    const bgmUrl = guid => ensureBgmObjectUrl(guid, 0);
+    function fetchActPreview(act, s, highlight, visit) {
+      const step = act.steps[s];
+      visit ||= previewVisit(doc.acts.indexOf(act), s);
+      const bg = visit.replay.map(i => act.steps[i]).findLast(st => st.backgroundGuid) || act;
+      const choices = choiceLayoutFromVisualSettings(null, step.choices.length, highlight);
+      choices.forEach((c, i) => c.text = step.choices[i].text);
+      return {
+        backgroundGuid: bg.backgroundGuid, backgroundFileId: bg.backgroundFileId,
+        portraits: step.frames[frameKey(act, visit.replay, buildStagePortraitStateMap)] || step.portraits,
+        portraitAccessories: StoryAccessories.apply(visit.before, step, visit.a, s),
+        dialogLayout: catalog.dialogLayout,
+        dialog: { speakerName: step.speakerName, text: step.text, hasSpeech: !!(step.speakerGuid || step.text) },
+        portraitTrigger: step.portraitTrigger, speakerGuid: step.speakerGuid, emotionBubble: step.emotionBubble,
+        choices, showChoices: !!choices.length && (highlight >= 0 || !step.text),
+      };
+    }
+    const cover = $("#cover"), begin = $("#begin");
+    const replayLabel = {
+      English: "Replay", Japanese: "もう一度",
+      Russian: "Ещё раз", Chinese_Traditional: "重新播放",
+    }[lang] || "重新播放";
+    function updateActActionButtons() {
+      cover.hidden = !!playback;
+      if (!playback) {
+        begin.textContent = replayLabel;
+        begin.focus();
+      }
+    }
+    document.title = $("#title").textContent = doc.title;
+    begin.onclick = () => startPlayback();
+    // 无交互时浏览器可能拒绝有声播放，下一次手势只恢复当前曲目。
+    function resumeBgm() {
+      const audio = stageBgm();
+      if (playback && audio.src && audio.paused && !audio.ended)
+        audio.play().catch(() => {});
+    }
+    document.addEventListener("click", resumeBgm, true);
+    document.addEventListener("keydown", resumeBgm, true);
+    bindStageInteraction();
+    fitStageScale();
+    window.addEventListener("resize", fitStageScale);
+    document.addEventListener("keydown", e => {
+      if (!playback || e.repeat) return;
+      if (e.key === "Escape") stopPlayback(false);
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onPlaybackPointer();
+      }
+    });
+    void startPlayback();
+  }
+startSite(window.story);

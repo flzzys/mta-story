@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,"><title>Story</title>
+<style>
+
+body.playback-active .stage-choices.playable .choice-btn {
+  pointer-events: auto;
+  cursor: pointer;
+}
+body.playback-active .stage-choices.playable .choice-btn:hover {
+  filter: brightness(1.12);
+}
+/* 位置/尺寸/颜色由 applyContinueIconLayout（预制体 Icon_Continue）注入 */
+.stage-advance {
+  /* Unity 预览未提供继续图标尺寸时，沿用 Panel_StoryDialog 的参考位置。 */
+  left: 1564px;
+  bottom: 34px;
+  width: 28px;
+  height: 19px;
+  position: absolute;
+  z-index: 6;
+  margin: 0;
+  padding: 0;
+  pointer-events: none;
+  transform-origin: center center;
+  animation: stage-advance-bounce 1s ease-in-out infinite;
+}
+.stage-advance-icon {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background-color: #d7bc55;
+  -webkit-mask-image: url("data:image/png;base64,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");
+  mask-image: url("data:image/png;base64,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");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+/* DialogContinueSign_Bouncing：anchoredPosition.y 43.358→52，scale 1→1.1149 */
+@keyframes stage-advance-bounce {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-8.642px) scale(1.1149);
+  }
+}
+
+
+.stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #0c0c0d;
+  overflow: hidden;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.stage img {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+.stage-inner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1920px;
+  height: 1080px;
+  transform-origin: 0 0;
+  background: #0c0c0d;
+}
+.stage-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1920px;
+  height: 1080px;
+  object-fit: cover;
+  object-position: center;
+  pointer-events: none;
+  z-index: 0;
+}
+.stage-act-fade {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 30;
+}
+/* 绘制顺序对齐 Unity PreviewHost：背景 → 顶栏(在立绘下) → 立绘 → 底栏 → 选项/台词 */
+.stage-topbar {
+  position: absolute;
+  left: -1px;
+  width: calc(100% + 2px);
+  top: 0;
+  height: 145.52px;
+  background: #000;
+  pointer-events: none;
+  z-index: 1;
+}
+.stage-portraits {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+}
+.stage-bottom {
+  position: absolute;
+  left: -1px;
+  width: calc(100% + 2px);
+  bottom: 0;
+  height: 268.1654px;
+  background: #000;
+  pointer-events: none;
+  z-index: 3;
+}
+.stage-name,
+.stage-text {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+  margin: 0;
+  font-family: "StoryDialog", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
+}
+.stage-name {
+  font-weight: 700;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.stage-text {
+  font-weight: 500;
+  color: #fff;
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.25;
+}
+.stage-portrait {
+  position: absolute;
+  width: max-content;
+  transform: translate(-50%, 0);
+  transform-origin: center bottom;
+  pointer-events: none;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+}
+.stage-portrait-sprite {
+  display: block;
+}
+.stage-portrait-accessory {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: var(--accessory-size);
+  height: auto;
+}
+.stage-portrait-accessory.tall {
+  width: auto;
+  height: var(--accessory-size);
+}
+/* 独立服务需要立绘原图尺寸才能确定锚点，贴图先到也不应悬空一帧。 */
+.stage-portrait:not([data-media-key]) > .stage-portrait-accessory {
+  visibility: hidden;
+}
+#stageEmotionBubble {
+  position: absolute;
+  z-index: 3;
+  object-fit: contain;
+  pointer-events: none;
+  translate: -50% -50%;
+  animation: bubble-pop .22s ease-in-out, var(--bubble-loop) ease-in-out .22s infinite;
+}
+#stageEmotionBubble[data-kind="Mad"] { --bubble-loop: bubble-mad .38s; }
+#stageEmotionBubble[data-kind="Exclamation"] { --bubble-loop: bubble-exclamation .7s; }
+#stageEmotionBubble[data-kind="Stress"] { --bubble-loop: bubble-stress .48s; }
+#stageEmotionBubble[data-kind="Sweat"] { --bubble-loop: bubble-sweat 1.1s; }
+#stageEmotionBubble[data-kind="Happy"] { --bubble-loop: bubble-happy .55s; }
+#stageEmotionBubble[data-kind="HeartFlutter"] { --bubble-loop: bubble-stress .48s; }
+@keyframes bubble-pop {
+  0% { transform: scale(.55); }
+  55% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+@keyframes bubble-mad {
+  25% { transform: rotate(-8deg); }
+  75% { transform: rotate(8deg); }
+}
+@keyframes bubble-exclamation { 50% { transform: translateY(calc(-8px * var(--bubble-scale))); } }
+@keyframes bubble-stress {
+  25% { transform: translateX(calc(3px * var(--bubble-scale))); }
+  75% { transform: translateX(calc(-3px * var(--bubble-scale))); }
+}
+@keyframes bubble-sweat { 50% { transform: translateY(calc(9px * var(--bubble-scale))); } }
+@keyframes bubble-happy {
+  25% { transform: rotate(-5deg); }
+  75% { transform: rotate(5deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #stageEmotionBubble { animation: none; }
+}
+.stage-choices {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+body:not(.playback-active) .stage-choices .choice-btn {
+  pointer-events: auto;
+  cursor: pointer;
+}
+body:not(.playback-active) .stage-choices .choice-btn:hover {
+  filter: brightness(1.08);
+}
+.choice-btn {
+  position: absolute;
+  transform-origin: center center;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 12px;
+  border: 1px solid #333;
+  border-radius: 0;
+  color: #fff;
+  font-family: "StoryDialog", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
+  font-weight: 500;
+  text-align: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  line-height: 1.15;
+  background: rgba(26, 31, 41, 0.95);
+}
+.choice-btn.hi {
+  background: rgba(89, 71, 31, 0.98);
+  border: 2px solid #e6b847;
+  box-shadow: none;
+}
+
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:white;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100dvh;overflow:hidden}
+.stage{width:min(100vw,177.77778dvh);border:0;border-radius:0;outline:none;touch-action:manipulation;cursor:pointer}
+.hidden,[hidden],audio{display:none!important}
+#cover{position:fixed;inset:0;z-index:40;display:grid;place-content:center;text-align:center;background:radial-gradient(ellipse at top,#223248,#090e16 75%);padding:5vw}
+h1{font-size:clamp(24px,5vw,76px);letter-spacing:.08em;overflow-wrap:anywhere}
+button{justify-self:center;cursor:pointer;background:#f8d17c;color:#181921;font-size:clamp(16px,1.5vw,24px);padding:.65em 2em;border:none;border-radius:4px;font-weight:600}
+button:hover{background:#ffe7b4}
+</style></head><body>
+
+      <audio id="stageBgm" class="hidden-audio" preload="auto"></audio>
+      <div id="stage" class="stage" tabindex="0" aria-label="剧情舞台">
+        <div id="stageInner" class="stage-inner">
+          <img id="stageBg" class="stage-bg" alt="" draggable="false" />
+          <div class="stage-topbar"></div>
+          <div id="stagePortraits" class="stage-portraits">
+            <img id="stageEmotionBubble" alt="" draggable="false" hidden />
+          </div>
+          <div class="stage-bottom" aria-hidden="true"></div>
+          <div id="stageName" class="stage-name"></div>
+          <div id="stageText" class="stage-text"></div>
+          <div id="stageChoices" class="stage-choices"></div>
+          <p id="stageAdvance" class="stage-advance hidden" aria-hidden="true">
+            <span class="stage-advance-icon" aria-hidden="true"></span>
+          </p>
+          <div id="stageActFade" class="stage-act-fade" aria-hidden="true"></div>
+        </div>
+      </div>
+
+<div id="cover" hidden><h1 id="title"></h1><button id="begin"></button></div>
+<script src="story.js"></script><script src="player.js"></script></body></html>
