@@ -747,9 +747,20 @@ function startSite(manifest) {
       if (gateIdx >= 0) playback.pendingPortraitGateStepIndex = gateIdx;
     }
     playback.waitingChoice = false;
+    playback.choiceOfferToken = 0;
     const resolved = act ? resolveStepChoicePlaybackTarget(act, playback.stepIndex, choice) : "";
-    if (resolved) jumpPlaybackOrNext(resolved, { fromLooseChoice: !!anchorId });
-    else void advancePlaybackLinear();
+    if (resolved) {
+      const found = findStepById(resolved, playback.actIndex);
+      if (
+        found &&
+        found.actIndex === playback.actIndex &&
+        found.stepIndex === playback.stepIndex
+      ) {
+        void advancePlaybackLinear();
+        return;
+      }
+      jumpPlaybackOrNext(resolved, { fromLooseChoice: !!anchorId });
+    } else void advancePlaybackLinear();
   }
 
   function looseGatePreviewVisit(act, previewStepIdx) {
@@ -3181,7 +3192,8 @@ function startSite(manifest) {
         playback.shownLooseGates.add(gateKey);
         const offered = await showPlaybackLooseChoices({ stepIndex: playback.stepIndex, atEnd: false });
         if (serial !== playbackStepSerial) {
-          playback.shownLooseGates.delete(gateKey);
+          // Ctrl 即时选分支会先行 playPlaybackStep 并递增 serial；门已消费，不能删掉 shown 标记。
+          if (!offered) playback.shownLooseGates.delete(gateKey);
           return;
         }
         if (offered) return;
@@ -3202,6 +3214,8 @@ function startSite(manifest) {
     playback.waitingChoice = false;
     playback.awaitingAdvance = false;
     playback.ignoreAdvanceFrame = false;
+    playback.choiceOfferToken = 0;
+    playback.looseChoicePicking = false;
     setAdvancePrompt(false);
     $("#stageChoices").classList.remove("playable");
     updateChoices([], null, -1, { instant: true });
@@ -3270,7 +3284,10 @@ function startSite(manifest) {
       ? looseEndGateStorageKey(playback.actIndex)
       : looseGateStorageKey(playback.actIndex, stepIndex);
     function abortLooseGateOffer() {
-      playback.shownLooseGates?.delete(gateStorageKey);
+      const stillOffering =
+        playback.looseAtEnd === !!atEnd &&
+        (atEnd ? playback.looseBeforeStepIndex < 0 : playback.looseBeforeStepIndex === stepIndex);
+      if (stillOffering) playback.shownLooseGates?.delete(gateStorageKey);
       playback.looseBeforeStepIndex = -1;
       playback.looseAtEnd = false;
       return false;
@@ -3320,10 +3337,15 @@ function startSite(manifest) {
     const atEnd = playback.looseAtEnd;
     const pendingJump = playback.pendingAfterLooseGateStepId || "";
     const act = doc.acts?.[playback?.actIndex];
+    const actIndex = playback.actIndex;
     playback.looseBeforeStepIndex = -1;
     playback.looseAtEnd = false;
     playback.waitingChoice = false;
+    playback.choiceOfferToken = 0;
     playback.pendingAfterLooseGateStepId = "";
+    playback.shownLooseGates ||= new Set();
+    if (atEnd) playback.shownLooseGates.add(looseEndGateStorageKey(actIndex));
+    else if (gateStep >= 0) playback.shownLooseGates.add(looseGateStorageKey(actIndex, gateStep));
     let resolvedTarget = (targetStepId || "").trim();
     if (act) {
       if (looseIndex >= 0) resolvedTarget = resolveLooseChoicePlaybackTarget(act, looseIndex, targetStepId);
@@ -3369,12 +3391,21 @@ function startSite(manifest) {
     const act = doc.acts[playback.actIndex];
     const step = act?.steps?.[playback.stepIndex];
     if (!step?.choices?.length) return;
+    const offerToken = (playback.choiceOfferToken = (playback.choiceOfferToken || 0) + 1);
+    playback.choiceOfferStepIndex = playback.stepIndex;
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
+    playback.waitingChoice = true;
     const preview = await fetchActPreview(act, playback.stepIndex, 0);
-    if (serial !== playbackStepSerial) return;
+    if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
+      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      return;
+    }
     const prevPortraits = await previousPortraits(act, playback.stepIndex, 0);
-    if (serial !== playbackStepSerial) return;
+    if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
+      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      return;
+    }
     await applyPreviewToStage(preview, {
       dialogText: playback.fullText ?? preview.dialog?.text ?? "",
       playPortraitTrigger: false,
@@ -3383,12 +3414,17 @@ function startSite(manifest) {
       stepIndex: playback.stepIndex,
       prevPortraits,
     });
-    if (serial !== playbackStepSerial) return;
+    if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
+      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      return;
+    }
     await updateChoices(preview.showChoices ? preview.choices || [] : [], step.choices, -1, {
       forceEnter: true,
     });
-    if (serial !== playbackStepSerial) return;
-    playback.waitingChoice = true;
+    if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
+      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      return;
+    }
     $("#stageChoices").classList.add("playable");
   }
 
@@ -3489,6 +3525,12 @@ function startSite(manifest) {
     }
     if (step.choices?.length) {
       if (tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
+      if (
+        playback.waitingChoice ||
+        (playback.choiceOfferToken > 0 && playback.choiceOfferStepIndex === playback.stepIndex)
+      ) {
+        return;
+      }
       void showPlaybackChoices();
       return;
     }
@@ -3498,14 +3540,15 @@ function startSite(manifest) {
   /** 网页播放 + 按住 Ctrl：自动选第一项（不播选项点选动画）。 */
   function tryCtrlSkipAutoPickFirstChoice(stepChoice, looseEntry) {
     if (!playback || !isPlaybackCtrlHeld() || playback.looseChoicePicking) return false;
-    playback.looseChoicePicking = false;
+    if (!looseEntry && !stepChoice) return false;
+    playback.looseChoicePicking = true;
+    playback.choiceOfferToken = 0;
     $("#stageChoices")?.classList.remove("playable");
     void updateChoices([], null, -1, { instant: true });
     if (looseEntry) {
       finishPlaybackLooseChoicePick(looseEntry.choice?.targetStepId || "", looseEntry.looseIndex);
       return true;
     }
-    if (!stepChoice) return false;
     finishPlaybackStepChoicePick(stepChoice);
     return true;
   }
@@ -3676,6 +3719,8 @@ function startSite(manifest) {
       clipPick: new Map(),
       firstActEnter: true,
       recordingAutoAdvance: opts.recordingAutoAdvance === true,
+      choiceOfferToken: 0,
+      choiceOfferStepIndex: -1,
     };
     document.body.classList.add("playback-active");
     updateActActionButtons();
