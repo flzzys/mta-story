@@ -944,6 +944,28 @@ function startSite(manifest) {
     for (const entry of preview.portraitAccessories || []) preloadMedia(portraitAccessoryItem(entry)?.textureGuid, 0);
   }
 
+  function portraitSpriteSwapOverlay(sprite) {
+    let overlay = sprite.nextElementSibling;
+    if (!overlay?.classList?.contains("stage-portrait-sprite-swap")) {
+      overlay = stageImage("stage-portrait-sprite stage-portrait-sprite-swap");
+      overlay.hidden = true;
+      sprite.after(overlay);
+    }
+    return overlay;
+  }
+
+  async function decodeStageImageElement(img, key) {
+    const cached = mediaCache.get(key);
+    const skipDecode = cached?.decoded && img.complete;
+    if (!skipDecode && typeof img.decode === "function") {
+      try {
+        await img.decode();
+      } catch {
+        /* 解码失败时仍显示，避免卡住 */
+      }
+    }
+  }
+
   /** 仅在资源变更时换 src；复用预加载缓存，舞台 img 解码完成后再提交，避免首帧卡顿 */
   async function applyImageMedia(img, guid, fileId, version) {
     const key = mediaKey(guid, fileId, version);
@@ -961,16 +983,29 @@ function startSite(manifest) {
       await loadMediaImage(guid, fileId, version);
       if (img.dataset.pendingKey !== pending) return;
       const url = mediaUrlStable(guid, fileId, version);
-      const cached = mediaCache.get(key);
-      if (img.getAttribute("src") !== url) img.src = url;
-      const skipDecode = cached?.decoded && img.complete;
-      if (!skipDecode && typeof img.decode === "function") {
-        try {
-          await img.decode();
-        } catch {
-          /* 解码失败时仍显示，避免卡住 */
-        }
+      const swappingPortrait =
+        img.classList.contains("stage-portrait-sprite")
+        && img.dataset.mediaKey
+        && img.dataset.mediaKey !== key
+        && img.getAttribute("src");
+      if (swappingPortrait) {
+        const overlay = portraitSpriteSwapOverlay(img);
+        overlay.style.width = img.style.width;
+        overlay.style.height = img.style.height;
+        overlay.hidden = false;
+        if (overlay.getAttribute("src") !== url) overlay.src = url;
+        await decodeStageImageElement(overlay, key);
+        if (img.dataset.pendingKey !== pending) return;
+        if (img.getAttribute("src") !== url) img.src = url;
+        await decodeStageImageElement(img, key);
+        if (img.dataset.pendingKey !== pending) return;
+        img.dataset.mediaKey = key;
+        overlay.hidden = true;
+        delete img.dataset.pendingKey;
+        return;
       }
+      if (img.getAttribute("src") !== url) img.src = url;
+      await decodeStageImageElement(img, key);
       if (img.dataset.pendingKey !== pending) return;
       img.dataset.mediaKey = key;
       delete img.dataset.pendingKey;
@@ -2675,9 +2710,20 @@ function startSite(manifest) {
     if (location.protocol !== "file:" && window.AudioContext) {
       try {
         soundContext = new AudioContext({ latencyHint: "interactive" });
-        document.addEventListener("click", unlockShortSounds, true);
-        document.addEventListener("touchstart", unlockShortSounds, true);
-        document.addEventListener("keydown", unlockShortSounds, true);
+        soundContext.addEventListener("statechange", () => {
+          syncBgmIosElementOutput();
+          if (soundContext?.state === "running") retryBlockedBgmIfNeeded();
+        });
+        const unlock = () => {
+          unlockShortSounds();
+          retryBlockedBgmIfNeeded();
+        };
+        document.addEventListener("click", unlock, true);
+        document.addEventListener("touchstart", unlock, true);
+        document.addEventListener("keydown", unlock, true);
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") unlock();
+        });
       } catch { /* 使用媒体元素 */ }
     }
     return soundContext;
@@ -2689,6 +2735,14 @@ function startSite(manifest) {
 
   function bgmElementVolumeUnsupported() {
     return /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
+
+  /** iOS 上元素经 Web Audio 增益时须静音；上下文未运行则退回元素直出，避免无声或播几秒后停。 */
+  function syncBgmIosElementOutput() {
+    if (!bgmElementVolumeUnsupported()) return;
+    const el = stageBgm();
+    if (!el) return;
+    if (bgmMediaGain) el.muted = soundContext?.state === "running";
   }
 
   function retryBlockedBgmIfNeeded() {
@@ -2708,8 +2762,7 @@ function startSite(manifest) {
       bgmMediaGain = ctx.createGain();
       src.connect(bgmMediaGain).connect(ctx.destination);
       el.volume = 1;
-      // iOS 上元素直通与 Web Audio 并行输出易失真；增益只走图，元素静音。
-      if (bgmElementVolumeUnsupported()) el.muted = true;
+      syncBgmIosElementOutput();
     } catch { bgmMediaGain = null; }
   }
 
@@ -2827,8 +2880,9 @@ function startSite(manifest) {
   // 预读即将经过的分支。限制窗口和图片并发，当前句始终可直接请求。
   let pendingImages = new Map();
   let decodingImages = 0;
+  let playbackImageDecodeConcurrency = 2;
   function pumpPlaybackImages() {
-    while (playback && pendingImages.size && decodingImages < 2) {
+    while (playback && pendingImages.size && decodingImages < playbackImageDecodeConcurrency) {
       const [key, args] = pendingImages.entries().next().value;
       pendingImages.delete(key);
       if (mediaCache.has(key)) continue;
@@ -2954,9 +3008,18 @@ function startSite(manifest) {
     const url = objectUrl || bgmUrl(bgmGuid);
     el.dataset.track = bgmGuid;
     if (el.getAttribute("src") !== url) el.src = url;
+    unlockShortSounds();
+    const ctx = soundContext;
+    if (ctx?.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch { /* 手势丢失时仍尝试 play */ }
+    }
+    syncBgmIosElementOutput();
     try {
       await el.play();
       bgmPlayBlocked = false;
+      syncBgmIosElementOutput();
     } catch (e) {
       if (playback !== session || session.currentBgmGuid !== bgmGuid) return;
       if (e.name === "NotAllowedError") bgmPlayBlocked = true;
@@ -3544,7 +3607,12 @@ function startSite(manifest) {
 
   function advancePlaybackFromCurrent() {
     if (!playback?.awaitingAdvance || playback.finishing || playback.waitingChoice || dialogTyping.isTyping) return;
-    if (playback.bgmDeferred) playback.bgmDeferred = false;
+    if (playback.bgmDeferred) {
+      playback.bgmDeferred = false;
+      const act = doc.acts[playback.actIndex];
+      const guid = findActBgmGuidAtOrBefore(act, playback.stepIndex);
+      if (guid) void tryPlayStepBgm(guid);
+    }
     // 同步消费本句的推进机会，避免连点和 Ctrl 在跨幕淡出期间重复发起跳转。
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
@@ -4022,6 +4090,10 @@ function startSite(manifest) {
     stage.addEventListener("dragstart", (e) => e.preventDefault());
     stage.addEventListener("selectstart", (e) => e.preventDefault());
     stage.addEventListener("click", e => { if (!e.defaultPrevented) onStageClick(); });
+    stage.addEventListener("touchend", () => {
+      unlockShortSounds();
+      retryBlockedBgmIfNeeded();
+    }, { passive: true });
   }
 
 
@@ -4046,7 +4118,10 @@ function startSite(manifest) {
     const warmTracks = new Map();
     const ensureBgmObjectUrl = (guid, clip) => {
       const url = media[guid + ":" + clip];
-      return warmTracks.get(url) || url;
+      if (!url) return url;
+      // 预载未完成时仍用直链播放，避免 await 脱离用户手势导致 iOS 几秒后停播。
+      const warm = warmTracks.get(url);
+      return typeof warm === "string" ? warm : url;
     };
     function warmPlaybackBgm(guid) {
       const url = bgmUrl(guid);
@@ -4088,7 +4163,7 @@ function startSite(manifest) {
       if (!playback && openMenuAfterPlaybackEnd) {
         openMenuAfterPlaybackEnd = false;
         cover.hidden = true;
-        openSiteMenu();
+        openSiteMenu({ storiesOnly: true });
         return;
       }
       cover.hidden = !!playback;
@@ -4129,6 +4204,10 @@ function startSite(manifest) {
       English: "Story", Japanese: "ストーリー",
       Russian: "Сюжет", Chinese_Traditional: "劇情",
     }[lang] || "剧情";
+    const currentStoryLabel = {
+      English: " (current)", Japanese: "（現在）",
+      Russian: " (текущий)", Chinese_Traditional: "（當前）",
+    }[lang] || "（当前）";
     if (siteMenuBtn) {
       siteMenuBtn.textContent = menuBtnLabel;
       siteMenuBtn.onclick = e => { e.stopPropagation(); toggleSiteMenu(); };
@@ -4167,28 +4246,36 @@ function startSite(manifest) {
     if (siteMenuSfx) siteMenuSfx.value = "100";
     wireVolumeSlider(siteMenuBgm, "bgm", applySiteBgmVolume);
     wireVolumeSlider(siteMenuSfx, "sfx");
+    const siteMenuAudio = $("#siteMenuAudio"), siteMenuTitleEl = $("#siteMenuTitle");
+    function applySiteMenuMode(storiesOnly) {
+      if (siteMenuAudio) siteMenuAudio.hidden = storiesOnly;
+      if (siteMenuTitleEl) siteMenuTitleEl.hidden = storiesOnly;
+    }
     function renderSiteMenuStories() {
       if (!siteMenuStoryList) return;
       siteMenuStoryList.replaceChildren();
-      for (const entry of storyList) {
+      storyList.forEach((entry, index) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.textContent = entry.title || entry.doc?.title || "Story";
+        const title = entry.title || entry.doc?.title || "Story";
+        const mark = entry.guid === activeStoryGuid ? currentStoryLabel : "";
+        btn.textContent = (index + 1) + ". " + title + mark;
         btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
         siteMenuStoryList.appendChild(btn);
-      }
+      });
     }
     function closeSiteMenu() {
       if (siteMenu) siteMenu.hidden = true;
     }
-    function openSiteMenu() {
+    function openSiteMenu(opts = {}) {
       if (!siteMenu) return;
+      applySiteMenuMode(opts.storiesOnly === true);
       renderSiteMenuStories();
       siteMenu.hidden = false;
     }
     function toggleSiteMenu() {
       if (!siteMenu) return;
-      if (siteMenu.hidden) openSiteMenu();
+      if (siteMenu.hidden) openSiteMenu({ storiesOnly: false });
       else closeSiteMenu();
     }
     function activateStory(entry) {
@@ -4259,6 +4346,12 @@ function startSite(manifest) {
         openMenuAfterPlaybackEnd = true;
         await finishNaturally();
       };
+    }
+    playbackImageDecodeConcurrency = 6;
+    for (const [key, assetPath] of Object.entries(media)) {
+      if (!/\.(png|jpe?g|webp|gif)$/i.test(assetPath)) continue;
+      const m = /^([0-9a-f]{32}):(\d+)/i.exec(key);
+      if (m) preloadMedia(m[1], Number(m[2]));
     }
     void startPlayback();
   }

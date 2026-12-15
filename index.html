@@ -160,6 +160,12 @@ body.playback-active .stage-choices.playable .choice-btn:hover {
 .stage-portrait-sprite {
   display: block;
 }
+/* 换表情时在旧图上方解码新图，避免 Chrome 清 src 瞬时闪白 */
+.stage-portrait-sprite-swap {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+}
 .stage-portrait-accessory {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -294,7 +300,7 @@ button:hover{background:#ffe7b4}
         </div>
       </div>
 
-<div id="siteVersion" aria-label="版本">v0</div>
+<div id="siteVersion" aria-label="版本">v2</div>
 <button type="button" id="siteMenuBtn"></button>
 <div id="siteMenu" hidden><div id="siteMenuPanel"><h2 id="siteMenuTitle"></h2>
 <section id="siteMenuAudio">
