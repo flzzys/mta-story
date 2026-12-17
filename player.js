@@ -467,13 +467,66 @@ function frameKey(act, replay, build) {
     return JSON.stringify([...build(act, replay.at(-1), replay)]);
   }
 function startSite(manifest) {
-    const { media, lang } = manifest;
+    const languageNativeLabels = {
+      Chinese_Simplified: "简体中文",
+      English: "English",
+      Chinese_Traditional: "繁體中文",
+      Japanese: "日本語",
+      Russian: "Русский",
+    };
+    const { media, languages = [], fallbacks = {}, languageLabels = {} } = manifest;
     const storyList = manifest.stories?.length ? manifest.stories : [{
       guid: "", title: manifest.doc?.title || "Story", doc: manifest.doc,
       catalog: manifest.catalog, portraitTops: manifest.portraitTops || {},
+      characterNames: manifest.characterNames || {},
     }];
     let doc = storyList[0].doc, catalog = storyList[0].catalog,
-      portraitTops = storyList[0].portraitTops || {};
+      portraitTops = storyList[0].portraitTops || {}, characterNames = storyList[0].characterNames || {};
+    function matchBrowserLocale(tag, available) {
+      const normalized = (tag || "").trim().replace(/_/g, "-");
+      if (!normalized) return "";
+      const lower = normalized.toLowerCase();
+      const exact = {
+        "zh-cn": "Chinese_Simplified", "zh-sg": "Chinese_Simplified", "zh-hans": "Chinese_Simplified",
+        "zh-tw": "Chinese_Traditional", "zh-hk": "Chinese_Traditional", "zh-mo": "Chinese_Traditional",
+        "zh-hant": "Chinese_Traditional",
+        en: "English", ja: "Japanese", ru: "Russian",
+      };
+      if (exact[lower] && available.includes(exact[lower])) return exact[lower];
+      const base = lower.split("-")[0];
+      if (base === "zh") {
+        if (/hant|tw|hk|mo/i.test(lower)) {
+          if (available.includes("Chinese_Traditional")) return "Chinese_Traditional";
+        }
+        if (available.includes("Chinese_Simplified")) return "Chinese_Simplified";
+        if (available.includes("Chinese_Traditional")) return "Chinese_Traditional";
+      }
+      if (base === "en" && available.includes("English")) return "English";
+      if (base === "ja" && available.includes("Japanese")) return "Japanese";
+      if (base === "ru" && available.includes("Russian")) return "Russian";
+      return "";
+    }
+    function browserLanguagePreference(available) {
+      if (!available?.length) return "";
+      const tags = navigator.languages?.length ? navigator.languages : [navigator.language || ""];
+      for (const tag of tags) {
+        const hit = matchBrowserLocale(tag, available);
+        if (hit) return hit;
+      }
+      return "";
+    }
+    let siteLang = manifest.lang;
+    try {
+      const saved = localStorage.getItem("mta-story.lang");
+      if (saved && languages.includes(saved)) siteLang = saved;
+      else {
+        const fromBrowser = browserLanguagePreference(languages);
+        if (fromBrowser) siteLang = fromBrowser;
+      }
+    } catch {
+      const fromBrowser = browserLanguagePreference(languages);
+      if (fromBrowser) siteLang = fromBrowser;
+    }
     
   const REF_W = 1920;
   const REF_H = 1080;
@@ -876,7 +929,65 @@ function startSite(manifest) {
     isTyping: false,
     fullText: "",
     speakerGuid: "",
+    visibleCount: 0,
   };
+  let dialogCharDurationByLanguage = null;
+
+  function rebuildDialogCharDurationMap() {
+    const c = catalog;
+    if (!c) {
+      dialogCharDurationByLanguage = null;
+      return;
+    }
+    if (c.dialogCharDurationByLanguage && typeof c.dialogCharDurationByLanguage === "object") {
+      dialogCharDurationByLanguage = c.dialogCharDurationByLanguage;
+      return;
+    }
+    if (Array.isArray(c.dialogCharDurations) && c.dialogCharDurations.length) {
+      dialogCharDurationByLanguage = Object.fromEntries(
+        c.dialogCharDurations
+          .filter((e) => e?.language && e.duration > 0)
+          .map((e) => [e.language, e.duration]),
+      );
+      return;
+    }
+    const fallback = c.dialogCharDuration > 0 ? c.dialogCharDuration : 0.03;
+    dialogCharDurationByLanguage = { Chinese_Simplified: fallback };
+  }
+
+  /** 与 Unity LocalizationData.durationPerText 一致，随当前预览/站点语言变化。 */
+  function dialogCharDurationForLanguage(lang) {
+    lang ||= previewLanguage();
+    const fallback = catalog?.dialogCharDuration > 0 ? catalog.dialogCharDuration : 0.03;
+    const map = dialogCharDurationByLanguage;
+    if (!map) return fallback;
+    if (map[lang] > 0) return map[lang];
+    const chain = doc?.localization?.fallbacks?.[lang];
+    if (chain && map[chain] > 0) return map[chain];
+    if (map.Chinese_Simplified > 0) return map.Chinese_Simplified;
+    return fallback;
+  }
+  const STAGE_TEXT_CHAR_HIDDEN = "stage-text-char-hidden";
+
+  function mountStageTextTyping(textEl, fullText, visibleCount = 0) {
+    textEl.replaceChildren();
+    if (!fullText) return;
+    const frag = document.createDocumentFragment();
+    for (let j = 0; j < fullText.length; j++) {
+      const span = document.createElement("span");
+      if (j >= visibleCount) span.className = STAGE_TEXT_CHAR_HIDDEN;
+      span.textContent = fullText[j];
+      frag.appendChild(span);
+    }
+    textEl.appendChild(frag);
+  }
+
+  function setStageTextTypedCount(textEl, visibleCount) {
+    const spans = textEl.children;
+    for (let j = 0; j < spans.length; j++) {
+      spans[j].classList.toggle(STAGE_TEXT_CHAR_HIDDEN, j >= visibleCount);
+    }
+  }
   const stageBgm = () => $("#stageBgm");
 
 
@@ -1027,7 +1138,11 @@ function startSite(manifest) {
 
   function currentStageDialogText() {
     const textEl = $("#stageText");
-    if (dialogTyping.isTyping) return textEl?.textContent || "";
+    if (dialogTyping.isTyping) {
+      const full = dialogTyping.fullText;
+      if (full != null && full !== "") return full.slice(0, dialogTyping.visibleCount);
+      return textEl?.textContent || "";
+    }
     const stored = dialogTyping.fullText;
     if (stored != null && stored !== "") return stored;
     return textEl?.textContent || "";
@@ -2368,7 +2483,12 @@ function startSite(manifest) {
     const textEl = $("#stageText");
     const dlg = dialog || {};
     nameEl.textContent = dlg.speakerName || "";
-    textEl.textContent = dlg.text || "";
+    if (!dialogTyping.isTyping) {
+      textEl.textContent = dlg.text || "";
+    } else {
+      const full = dialogTyping.fullText || dlg.text || "";
+      mountStageTextTyping(textEl, full, dialogTyping.visibleCount);
+    }
 
     if (!layout) {
       nameEl.style.cssText = "";
@@ -3098,6 +3218,7 @@ function startSite(manifest) {
     if (nameEl) nameEl.textContent = "";
     if (textEl) textEl.textContent = "";
     dialogTyping.fullText = "";
+    dialogTyping.visibleCount = 0;
     if (playback) playback.fullText = "";
   }
 
@@ -3113,12 +3234,12 @@ function startSite(manifest) {
   }
 
   function stopTyping() {
-    if (dialogTyping.timer) {
-      clearInterval(dialogTyping.timer);
+    if (dialogTyping.timer != null) {
+      cancelAnimationFrame(dialogTyping.timer);
       dialogTyping.timer = null;
     }
-    if (playback?.typingTimer) {
-      clearInterval(playback.typingTimer);
+    if (playback?.typingTimer != null) {
+      cancelAnimationFrame(playback.typingTimer);
       playback.typingTimer = null;
     }
     dialogTyping.isTyping = false;
@@ -3132,6 +3253,7 @@ function startSite(manifest) {
       stopTyping();
       const textEl = $("#stageText");
       textEl.textContent = full;
+      dialogTyping.visibleCount = full.length;
     }
     tryShowAdvancePromptAfterText();
   }
@@ -3152,29 +3274,49 @@ function startSite(manifest) {
       tryShowAdvancePromptAfterText();
       return;
     }
-    const duration = catalog?.dialogCharDuration > 0 ? catalog.dialogCharDuration : 0.03;
-    let i = 0;
+    const durationMs = dialogCharDurationForLanguage() * 1000;
     dialogTyping.isTyping = true;
+    dialogTyping.visibleCount = 0;
     syncPlaybackTypingFlag();
-    textEl.textContent = "";
+    mountStageTextTyping(textEl, initial, 0);
     const speaker = playback && characterMeta(dialogTyping.speakerGuid);
     const interval = speaker?.dialogSoundInterval > 0 ? speaker.dialogSoundInterval : 0.15;
     let nextSound = 0;
-    const tick = () => {
-      const line = dialogTyping.fullText || playback?.fullText || "";
-      i += 1;
-      textEl.textContent = line.slice(0, i);
-      // 在文字真正出现的同一帧发声，卡顿和跳过时不积压音效。
+    let nextRevealAt = performance.now();
+
+    const onCharRevealed = () => {
       if (speaker?.dialogSoundGuid && performance.now() >= nextSound) {
         nextSound = performance.now() + interval * 1000;
         void playUiSoundOnce(speaker.dialogSoundGuid, true);
       }
-      if (i >= line.length) {
+    };
+
+    const pump = () => {
+      const line = dialogTyping.fullText || playback?.fullText || "";
+      const now = performance.now();
+      while (dialogTyping.visibleCount < line.length && now >= nextRevealAt) {
+        dialogTyping.visibleCount += 1;
+        setStageTextTypedCount(textEl, dialogTyping.visibleCount);
+        onCharRevealed();
+        nextRevealAt += durationMs;
+      }
+      if (dialogTyping.visibleCount >= line.length) {
         stopTyping();
         tryShowAdvancePromptAfterText();
+        return;
       }
+      dialogTyping.timer = requestAnimationFrame(pump);
+      if (playback) playback.typingTimer = dialogTyping.timer;
     };
-    dialogTyping.timer = setInterval(tick, duration * 1000);
+
+    // 对齐 Unity：首字立即显示，之后每 durationPerText 显示一字（WaitForSecondsRealtime）。
+    if (initial.length) {
+      dialogTyping.visibleCount = 1;
+      setStageTextTypedCount(textEl, 1);
+      onCharRevealed();
+      nextRevealAt = performance.now() + durationMs;
+    }
+    dialogTyping.timer = requestAnimationFrame(pump);
     if (playback) playback.typingTimer = dialogTyping.timer;
   }
 
@@ -4126,8 +4268,17 @@ function startSite(manifest) {
     const editGeneration = 0;
     let playbackLiveTimer, choiceAdvanceTimer;
     const dialogVisualCatalog = () => catalog.dialogVisualSettings;
-    const previewLanguage = () => lang;
-    const resolveLanguage = () => "";
+    const previewLanguage = () => siteLang;
+    function resolveLanguage(values, lang) {
+      lang ||= siteLang;
+      return values?.[lang] || values?.[fallbacks[lang]] || values?.Chinese_Simplified || "";
+    }
+    function localizedName(step) {
+      if (!step?.speakerGuid) return "";
+      if (step.hideSpeakerName) return "？？？";
+      const values = characterNames[step.speakerGuid];
+      return resolveLanguage(values) || values?.[cn] || "";
+    }
     const portraitTop = img => portraitTops[img.dataset.mediaKey] || [0.5, 1];
     const previewForStageTrigger = () => lastStagePreview;
     const playbackStartPosition = () => ({ actIndex: 0, stepIndex: 0 });
@@ -4160,23 +4311,32 @@ function startSite(manifest) {
       const step = act.steps[s];
       visit ||= previewVisit(doc.acts.indexOf(act), s);
       const bg = visit.replay.map(i => act.steps[i]).findLast(st => st.backgroundGuid) || act;
+      const lang = previewLanguage();
+      const text = resolveLanguage(step.values, lang) || step.text || "";
       const choices = choiceLayoutFromVisualSettings(null, step.choices.length, highlight);
-      choices.forEach((c, i) => c.text = step.choices[i].text);
+      choices.forEach((c, i) => {
+        const row = step.choices[i];
+        c.text = resolveLanguage(row?.values, lang) || row?.text || "选项 " + (i + 1);
+      });
       return {
         backgroundGuid: bg.backgroundGuid, backgroundFileId: bg.backgroundFileId,
         portraits: step.frames[frameKey(act, visit.replay, buildStagePortraitStateMap)] || step.portraits,
         portraitAccessories: StoryAccessories.apply(visit.before, step, visit.a, s),
         dialogLayout: catalog.dialogLayout,
-        dialog: { speakerName: step.speakerName, text: step.text, hasSpeech: !!(step.speakerGuid || step.text) },
+        dialog: {
+          speakerName: localizedName(step),
+          text,
+          hasSpeech: !!(step.speakerGuid || text),
+        },
         portraitTrigger: step.portraitTrigger, speakerGuid: step.speakerGuid, emotionBubble: step.emotionBubble,
-        choices, showChoices: !!choices.length && (highlight >= 0 || !step.text),
+        choices, showChoices: !!choices.length && (highlight >= 0 || !text),
       };
     }
     const cover = $("#cover"), begin = $("#begin");
-    const replayLabel = {
+    const replayLabels = {
       English: "Replay", Japanese: "もう一度",
       Russian: "Ещё раз", Chinese_Traditional: "重新播放",
-    }[lang] || "重新播放";
+    };
     let openMenuAfterPlaybackEnd = false;
     function updateActActionButtons() {
       if (!playback && openMenuAfterPlaybackEnd) {
@@ -4187,7 +4347,7 @@ function startSite(manifest) {
       }
       cover.hidden = !!playback;
       if (!playback) {
-        begin.textContent = replayLabel;
+        begin.textContent = replayLabels[siteLang] || "重新播放";
         begin.focus();
       }
     }
@@ -4203,39 +4363,89 @@ function startSite(manifest) {
     const siteMenuBtn = $("#siteMenuBtn"), siteMenu = $("#siteMenu"), siteMenuStoryList = $("#siteMenuStoryList");
     const siteMenuStories = $("#siteMenuStories");
     const siteMenuBgm = $("#siteMenuBgm"), siteMenuSfx = $("#siteMenuSfx");
-    const menuBtnLabel = {
+    const menuBtnLabels = {
       English: "Menu (Esc)", Japanese: "メニュー (Esc)",
       Russian: "Меню (Esc)", Chinese_Traditional: "選單 (Esc)",
-    }[lang] || "菜单 (Esc)";
-    const menuTitle = {
+    };
+    const menuTitles = {
       English: "Menu", Japanese: "メニュー",
       Russian: "Меню", Chinese_Traditional: "選單",
-    }[lang] || "菜单";
-    const menuBgmLabel = {
+    };
+    const menuBgmLabels = {
       English: "Music", Japanese: "音楽",
       Russian: "Музыка", Chinese_Traditional: "音樂",
-    }[lang] || "音乐";
-    const menuSfxLabel = {
+    };
+    const menuSfxLabels = {
       English: "Sound effects", Japanese: "効果音",
       Russian: "Эффекты", Chinese_Traditional: "音效",
-    }[lang] || "音效";
-    const menuStoriesTitle = {
+    };
+    const menuStoriesTitles = {
       English: "Story", Japanese: "ストーリー",
       Russian: "Сюжет", Chinese_Traditional: "劇情",
-    }[lang] || "剧情";
-    const currentStoryLabel = {
+    };
+    const currentStoryLabels = {
       English: " (current)", Japanese: "（現在）",
       Russian: " (текущий)", Chinese_Traditional: "（當前）",
-    }[lang] || "（当前）";
+    };
+    function applySiteChromeLanguage() {
+      document.body.classList.toggle("site-multilang", languages.length > 1);
+      document.documentElement.lang = ({
+        Chinese_Simplified: "zh-CN", Chinese_Traditional: "zh-TW",
+        English: "en", Japanese: "ja", Russian: "ru",
+      })[siteLang] || "zh-CN";
+      if (siteMenuBtn) siteMenuBtn.textContent = menuBtnLabels[siteLang] || "菜单 (Esc)";
+      if (siteMenu) {
+        $("#siteMenuTitle").textContent = menuTitles[siteLang] || "菜单";
+        $("#siteMenuBgmLabel").textContent = menuBgmLabels[siteLang] || "音乐";
+        $("#siteMenuSfxLabel").textContent = menuSfxLabels[siteLang] || "音效";
+        $("#siteMenuStoriesTitle").textContent = menuStoriesTitles[siteLang] || "剧情";
+      }
+      for (const btn of siteLangList?.querySelectorAll("button[data-lang]") || []) {
+        btn.classList.toggle("active", btn.dataset.lang === siteLang);
+      }
+      updateActActionButtons();
+    }
+    const siteLangWrap = $("#siteLangWrap"),
+      siteLangBtn = $("#siteLangBtn"), siteLangMenu = $("#siteLangMenu"), siteLangList = $("#siteLangList");
+    if (siteLangBtn && siteLangMenu && languages.length > 1) {
+      if (siteLangWrap) siteLangWrap.hidden = false;
+      siteLangBtn.onclick = e => {
+        e.stopPropagation();
+        siteLangMenu.hidden = !siteLangMenu.hidden;
+        if (!siteLangMenu.hidden && siteMenu && !siteMenu.hidden) closeSiteMenu();
+      };
+      siteLangList.replaceChildren();
+      for (const code of languages) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.lang = code;
+        btn.textContent = languageNativeLabels[code] || languageLabels[code] || code;
+        btn.classList.toggle("active", code === siteLang);
+        btn.onclick = e => {
+          e.stopPropagation();
+          if (code === siteLang) { siteLangMenu.hidden = true; return; }
+          siteLang = code;
+          try { localStorage.setItem("mta-story.lang", code); } catch {}
+          applySiteChromeLanguage();
+          siteLangMenu.hidden = true;
+          if (playback) void playPlaybackStep(true);
+        };
+        siteLangList.appendChild(btn);
+      }
+      document.addEventListener("click", () => { siteLangMenu.hidden = true; });
+      siteLangMenu.addEventListener("click", e => e.stopPropagation());
+    } else if (siteLangWrap) {
+      siteLangWrap.hidden = true;
+    }
+    applySiteChromeLanguage();
+    rebuildDialogCharDurationMap();
     if (siteMenuBtn) {
-      siteMenuBtn.textContent = menuBtnLabel;
-      siteMenuBtn.onclick = e => { e.stopPropagation(); toggleSiteMenu(); };
+      siteMenuBtn.onclick = e => { e.stopPropagation(); closeSiteLangMenu(); toggleSiteMenu(); };
+    }
+    function closeSiteLangMenu() {
+      if (siteLangMenu) siteLangMenu.hidden = true;
     }
     if (siteMenu) {
-      $("#siteMenuTitle").textContent = menuTitle;
-      $("#siteMenuBgmLabel").textContent = menuBgmLabel;
-      $("#siteMenuSfxLabel").textContent = menuSfxLabel;
-      $("#siteMenuStoriesTitle").textContent = menuStoriesTitle;
       siteMenu.addEventListener("click", e => { if (e.target === siteMenu) closeSiteMenu(); });
       $("#siteMenuPanel")?.addEventListener("click", e => e.stopPropagation());
     }
@@ -4277,7 +4487,7 @@ function startSite(manifest) {
         const btn = document.createElement("button");
         btn.type = "button";
         const title = entry.title || entry.doc?.title || "Story";
-        const mark = entry.guid === activeStoryGuid ? currentStoryLabel : "";
+        const mark = entry.guid === activeStoryGuid ? (currentStoryLabels[siteLang] || "（当前）") : "";
         btn.textContent = (index + 1) + ". " + title + mark;
         btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
         siteMenuStoryList.appendChild(btn);
@@ -4306,7 +4516,9 @@ function startSite(manifest) {
         activeStoryGuid = entry.guid;
         doc = entry.doc;
         catalog = entry.catalog;
+        rebuildDialogCharDurationMap();
         portraitTops = entry.portraitTops || {};
+        characterNames = entry.characterNames || {};
         refreshStoryChrome();
       } else if (playback) {
         stopPlayback(false);
@@ -4350,7 +4562,8 @@ function startSite(manifest) {
       if (e.repeat || e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        toggleSiteMenu();
+        if (siteLangMenu && !siteLangMenu.hidden) closeSiteLangMenu();
+        else toggleSiteMenu();
         return;
       }
       if (!playback) return;

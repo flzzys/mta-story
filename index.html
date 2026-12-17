@@ -148,6 +148,9 @@ body.playback-active .stage-choices.playable .choice-btn:hover {
   word-break: break-word;
   line-height: 1.25;
 }
+.stage-text-char-hidden {
+  visibility: hidden;
+}
 .stage-portrait {
   position: absolute;
   width: max-content;
@@ -265,8 +268,19 @@ body.phone-portrait{position:fixed;left:50%;top:50%;width:100vh;width:100dvh;hei
 h1{font-size:clamp(24px,5vw,76px);letter-spacing:.08em;overflow-wrap:anywhere}
 button{justify-self:center;cursor:pointer;background:#f8d17c;color:#181921;font-size:clamp(16px,1.5vw,24px);padding:.65em 2em;border:none;border-radius:4px;font-weight:600}
 button:hover{background:#ffe7b4}
-#siteVersion{position:fixed;z-index:44;top:max(8px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));font-size:clamp(10px,1.1vw,13px);color:#f8d17c77;font-variant-numeric:tabular-nums;letter-spacing:.05em;pointer-events:none;user-select:none}
-#siteMenuBtn{position:fixed;z-index:45;top:max(28px,calc(env(safe-area-inset-top) + 20px));left:max(12px,env(safe-area-inset-left));font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation}
+#siteLeftNav{position:fixed;z-index:46;top:max(8px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));display:flex;flex-direction:column;align-items:flex-start;gap:.55rem;max-width:min(calc(100vw - 24px),20rem)}
+#siteLangWrap{position:relative;display:flex;flex-direction:column;align-items:flex-start}
+#siteLangBtn{width:2.75rem;height:2.75rem;min-width:2.75rem;min-height:2.75rem;padding:0;font-size:clamp(16px,1.6vw,22px);line-height:1;color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:50%;touch-action:manipulation;justify-self:auto;font-weight:600}
+#siteLangBtn:hover{background:#283042}
+#siteLangMenu{position:absolute;top:calc(100% + .35rem);left:0;z-index:47;min-width:9rem;max-width:min(92vw,16rem);padding:.45rem;background:#12151df0;border:1px solid #f8d17c55;border-radius:8px;box-shadow:0 8px 28px #000a}
+#siteLangList{display:grid;gap:.35rem}
+#siteLangList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.55em .85em;font-size:clamp(14px,1.4vw,18px);font-weight:500}
+#siteLangList button:hover{background:#283042;border-color:#f8d17c88}
+#siteLangList button.active{border-color:#f8d17c;background:#2a3348;color:#ffe7b4}
+#siteMenuBtn{font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation;justify-self:auto;font-weight:600;white-space:nowrap}
+#siteMenuBtn:hover{background:#283042}
+#siteVersion{position:fixed;z-index:44;top:max(10px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));font-size:clamp(10px,1.1vw,13px);color:#f8d17c77;font-variant-numeric:tabular-nums;letter-spacing:.05em;pointer-events:none;user-select:none}
+body.site-multilang #siteVersion{top:max(10px,env(safe-area-inset-top));left:max(56px,calc(env(safe-area-inset-left) + 44px))}
 #siteMenu{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:5vw;background:#000c}
 #siteMenuPanel{min-width:min(92vw,28rem);max-width:40rem;max-height:min(80vh,80dvh);overflow:auto;padding:1.25rem 1.5rem;background:#12151df0;border:1px solid #f8d17c55;border-radius:8px}
 #siteMenuTitle{margin:0 0 1rem;font-size:clamp(18px,2.5vw,28px);font-weight:600;letter-spacing:.06em}
@@ -300,8 +314,14 @@ button:hover{background:#ffe7b4}
         </div>
       </div>
 
-<div id="siteVersion" aria-label="版本">v616</div>
+<nav id="siteLeftNav" aria-label="站点">
 <button type="button" id="siteMenuBtn"></button>
+<div id="siteLangWrap" hidden>
+<button type="button" id="siteLangBtn" aria-haspopup="true" aria-expanded="false" title="语言">🌐</button>
+<div id="siteLangMenu" hidden><div id="siteLangList"></div></div>
+</div>
+</nav>
+<div id="siteVersion" aria-label="版本">v822</div>
 <div id="siteMenu" hidden><div id="siteMenuPanel"><h2 id="siteMenuTitle"></h2>
 <section id="siteMenuAudio">
 <label><span id="siteMenuBgmLabel"></span><input type="range" id="siteMenuBgm" min="0" max="100" value="70"><output for="siteMenuBgm"></output></label>
