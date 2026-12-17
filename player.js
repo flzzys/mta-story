@@ -4324,7 +4324,7 @@ function startSite(manifest) {
     const previewForStageTrigger = () => lastStagePreview;
     let openMenuAfterPlaybackEnd = false;
     let sitePlaybackJumpAct = null;
-    const sitePauseMenuBetweenActs = true;
+    const sitePauseMenuBetweenActs = false;
     const playbackStartPosition = () => {
       const actIndex = sitePlaybackJumpAct ?? 0;
       sitePlaybackJumpAct = null;
@@ -4402,7 +4402,8 @@ function startSite(manifest) {
     }
     let activeStoryGuid = storyList[0].guid;
     function refreshStoryChrome() {
-      document.title = $("#title").textContent = doc.title || "Story";
+      const label = resolveLanguage(doc.titleValues, siteLang) || doc.title || "Story";
+      document.title = $("#title").textContent = label;
     }
     refreshStoryChrome();
     begin.onclick = () => {
@@ -4489,6 +4490,9 @@ function startSite(manifest) {
           siteLang = code;
           try { localStorage.setItem("mta-story.lang", code); } catch {}
           applySiteChromeLanguage();
+          refreshStoryChrome();
+          renderSiteMenuStories();
+          renderSiteMenuActs();
           siteLangMenu.hidden = true;
           if (playback) void playPlaybackStep(true);
         };
@@ -4549,7 +4553,7 @@ function startSite(manifest) {
       storyList.forEach((entry, index) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        const title = entry.title || entry.doc?.title || "Story";
+        const title = resolveLanguage(entry.doc?.titleValues, siteLang) || entry.title || entry.doc?.title || "Story";
         const mark = entry.guid === activeStoryGuid ? (currentStoryLabels[siteLang] || "（当前）") : "";
         btn.textContent = (index + 1) + ". " + title + mark;
         btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
@@ -4558,7 +4562,7 @@ function startSite(manifest) {
       if (siteMenuStories) siteMenuStories.hidden = storyList.length <= 1;
     }
     function siteActLabel(act, index) {
-      return act?.title || `第${index + 1}幕`;
+      return resolveLanguage(act?.titleValues, siteLang) || act?.title || `第${index + 1}幕`;
     }
     function renderSiteMenuActs() {
       if (!siteMenuActList) return;
@@ -4677,6 +4681,15 @@ function startSite(manifest) {
     {
       const finishNaturally = finishPlaybackNaturally;
       finishPlaybackNaturally = async () => {
+        const storyIndex = storyList.findIndex(entry => entry.guid === activeStoryGuid);
+        const nextStory = storyIndex >= 0 && storyIndex < storyList.length - 1
+          ? storyList[storyIndex + 1]
+          : null;
+        if (nextStory) {
+          await finishNaturally();
+          activateStory(nextStory);
+          return;
+        }
         openMenuAfterPlaybackEnd = true;
         await finishNaturally();
       };
