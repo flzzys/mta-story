@@ -923,6 +923,13 @@ function startSite(manifest) {
 
   let playback = null;
   let playbackStepSerial = 0;
+  /** 导出页无 #btnPlay；网页编辑器预览播放不启用 Ctrl 快进（游戏内 StoryPlayer 仍使用视觉设置）。 */
+  const playbackCtrlFastSkipEnabled = !$("#btnPlay");
+  let playbackCtrlModifier = false;
+  let playbackCtrlSkipRaf = null;
+  let playbackCtrlSkipTimer = 0;
+  let playbackCtrlSkipLastTs = 0;
+  let playbackCtrlSkipModifierBound = false;
   const dialogTyping = {
     timer: null,
     isTyping: false,
@@ -3347,6 +3354,12 @@ function startSite(manifest) {
     if (!act?.steps?.length) return;
     playback.actIndex = actIndex;
     playback.stepIndex = Math.max(0, Math.min(stepIndex, act.steps.length - 1));
+    playback.visit = canonicalVisit(actIndex, playback.stepIndex);
+    playback.looseBeforeStepIndex = -1;
+    playback.looseAtEnd = false;
+    playback.waitingChoice = false;
+    playback.looseChoicePicking = false;
+    playback.pendingAfterLooseGateStepId = "";
     // 换幕只重置站场。保留上一句路径，让 playPlaybackStep 继承实际选项分支的饰品。
     stageRenderSerial++;
     hideEmotionBubble();
@@ -3378,6 +3391,11 @@ function startSite(manifest) {
     if (!act?.steps?.length) {
       await finishPlaybackNaturally();
       return;
+    }
+
+    const actChanged = session.actIndex !== actIndex;
+    if (actChanged) {
+      playback.shownLooseGates = new Set();
     }
 
     const fadeCfg = actBackgroundFadeCfg();
@@ -3500,6 +3518,7 @@ function startSite(manifest) {
       if (!display && step.choices?.length) {
         playback.awaitingAdvance = false;
         setAdvancePrompt(false);
+        if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
         await showPlaybackChoices();
       }
     } else if (step.choices?.length) {
@@ -3511,6 +3530,7 @@ function startSite(manifest) {
       });
       syncEditorToPlaybackStep();
       if (serial !== playbackStepSerial) return;
+      if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
       await showPlaybackChoices();
     } else {
       playback.lastPlayedStepIndex = playback.stepIndex;
@@ -3546,6 +3566,7 @@ function startSite(manifest) {
     playback.shownLooseGates.add(gateStorageKey);
     playback.looseBeforeStepIndex = atEnd ? -1 : stepIndex;
     playback.looseAtEnd = !!atEnd;
+    if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(null, entries[0])) return true;
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
 
@@ -3705,6 +3726,14 @@ function startSite(manifest) {
     }
     const nextAct = playback.actIndex + 1;
     if (doc.acts?.[nextAct]) {
+      if (
+        typeof sitePauseMenuBetweenActs !== "undefined" && sitePauseMenuBetweenActs &&
+        !isPlaybackCtrlHeld()
+      ) {
+        if (typeof openMenuAfterPlaybackEnd !== "undefined") openMenuAfterPlaybackEnd = true;
+        stopPlayback(false);
+        return;
+      }
       await enterPlaybackAct(nextAct, 0);
       return;
     }
@@ -3779,6 +3808,7 @@ function startSite(manifest) {
       return;
     }
     if (step.choices?.length) {
+      if (tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
       if (
         playback.waitingChoice ||
         (playback.choiceOfferToken > 0 && playback.choiceOfferStepIndex === playback.stepIndex)
@@ -3791,10 +3821,141 @@ function startSite(manifest) {
     jumpPlaybackOrNext(step.nextStepId || "");
   }
 
+  /** 网页/导出页播放 + 按住 Ctrl：自动选第一项（不播选项点选动画）。 */
+  function tryCtrlSkipAutoPickFirstChoice(stepChoice, looseEntry) {
+    if (!playbackCtrlFastSkipEnabled || !playback || !isPlaybackCtrlHeld() || playback.looseChoicePicking)
+      return false;
+    if (!looseEntry && !stepChoice) return false;
+    playback.looseChoicePicking = true;
+    playback.choiceOfferToken = 0;
+    $("#stageChoices")?.classList.remove("playable");
+    void updateChoices([], null, -1, { instant: true });
+    if (looseEntry) {
+      finishPlaybackLooseChoicePick(looseEntry.choice?.targetStepId || "", looseEntry.looseIndex);
+      return true;
+    }
+    finishPlaybackStepChoicePick(stepChoice);
+    return true;
+  }
+
+  function tryCtrlSkipAutoPickWaitingChoice() {
+    if (!playbackCtrlFastSkipEnabled || !playback?.waitingChoice || !isPlaybackCtrlHeld()) return false;
+    const act = doc.acts?.[playback.actIndex];
+    if (!act) return false;
+    if (playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd) {
+      const entries = playback.looseAtEnd
+        ? looseChoicesAtActEnd(act)
+        : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
+      return entries.length ? tryCtrlSkipAutoPickFirstChoice(null, entries[0]) : false;
+    }
+    const step = act.steps?.[playback.stepIndex];
+    const first = step?.choices?.[0];
+    return first ? tryCtrlSkipAutoPickFirstChoice(first) : false;
+  }
+
+  function ctrlFastSkipIntervalSec() {
+    const vis = dialogVisualCatalog();
+    const v = Number(vis.ctrlFastSkipInterval);
+    if (Number.isFinite(v) && v >= 0.01) return v;
+    return 0.1;
+  }
+
+  function isPlaybackCtrlHeld() {
+    return playbackCtrlFastSkipEnabled && playbackCtrlModifier;
+  }
+
+  function bindPlaybackCtrlSkipModifierTracking() {
+    if (!playbackCtrlFastSkipEnabled || playbackCtrlSkipModifierBound) return;
+    playbackCtrlSkipModifierBound = true;
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Control") playbackCtrlModifier = true;
+      },
+      true
+    );
+    window.addEventListener(
+      "keyup",
+      (e) => {
+        if (e.key === "Control") playbackCtrlModifier = false;
+      },
+      true
+    );
+    window.addEventListener("blur", () => {
+      playbackCtrlModifier = false;
+    });
+  }
+
+  function stopPlaybackCtrlSkipLoop() {
+    if (playbackCtrlSkipRaf != null) {
+      cancelAnimationFrame(playbackCtrlSkipRaf);
+      playbackCtrlSkipRaf = null;
+    }
+    playbackCtrlSkipTimer = 0;
+    playbackCtrlSkipLastTs = 0;
+  }
+
+  function startPlaybackCtrlSkipLoop() {
+    if (!playbackCtrlFastSkipEnabled) return;
+    stopPlaybackCtrlSkipLoop();
+    bindPlaybackCtrlSkipModifierTracking();
+    playbackCtrlSkipLastTs = performance.now();
+    const tick = (now) => {
+      if (!playback) {
+        stopPlaybackCtrlSkipLoop();
+        return;
+      }
+      const dt = Math.max(0, (now - playbackCtrlSkipLastTs) / 1000);
+      playbackCtrlSkipLastTs = now;
+      tickPlaybackCtrlFastSkip(dt);
+      playbackCtrlSkipRaf = requestAnimationFrame(tick);
+    };
+    playbackCtrlSkipRaf = requestAnimationFrame(tick);
+  }
+
+  /** 按住 Ctrl：按视觉设置间隔推进（先打完字再下一句；遇选项自动选第一项）。 */
+  function tickPlaybackCtrlFastSkip(dt) {
+    if (!playbackCtrlFastSkipEnabled || !isPlaybackCtrlHeld() || playback.looseChoicePicking ||
+        (!playback.awaitingAdvance && !playback.waitingChoice)) {
+      playbackCtrlSkipTimer = 0;
+      return;
+    }
+
+    const interval = ctrlFastSkipIntervalSec();
+    playbackCtrlSkipTimer += dt;
+    if (playbackCtrlSkipTimer < interval) return;
+    playbackCtrlSkipTimer %= interval;
+
+    if (playback.waitingChoice) {
+      tryCtrlSkipAutoPickWaitingChoice();
+      return;
+    }
+    if (!playback.awaitingAdvance) return;
+
+    if (dialogTyping.isTyping) finishTyping();
+    else advancePlaybackFromCurrent();
+  }
+
+  function tryAutoPickSingleLooseGateOnStageClick() {
+    if (!playbackCtrlFastSkipEnabled || !playback?.waitingChoice || playback.looseChoicePicking) return false;
+    if (!(playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd)) return false;
+    const act = doc.acts?.[playback.actIndex];
+    if (!act) return false;
+    const entries = playback.looseAtEnd
+      ? looseChoicesAtActEnd(act)
+      : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
+    if (entries.length !== 1) return false;
+    return tryCtrlSkipAutoPickFirstChoice(null, entries[0]);
+  }
+
   function onPlaybackPointer() {
     retryBlockedBgmIfNeeded();
     if (!playback || playback.looseChoicePicking) return;
-    if (playback.waitingChoice) return;
+    if (playback.waitingChoice) {
+      tryAutoPickSingleLooseGateOnStageClick();
+      return;
+    }
+    if (isPlaybackCtrlHeld()) return;
     if (playback.ignoreAdvanceFrame) {
       playback.ignoreAdvanceFrame = false;
       return;
@@ -3819,8 +3980,13 @@ function startSite(manifest) {
     if (!doc?.acts?.length) return;
     if (playback) {
       if (!opts.fromRecording) {
-        stopPlayback(true);
-        return;
+        const siteJump =
+          typeof sitePlaybackJumpAct === "number" && Number.isFinite(sitePlaybackJumpAct);
+        if (!$("#btnPlay") && siteJump) stopPlayback(false);
+        else {
+          stopPlayback(true);
+          return;
+        }
       }
     }
     const { actIndex: startAct, stepIndex: startStep } = playbackStartPosition();
@@ -3843,7 +4009,7 @@ function startSite(manifest) {
       ignoreAdvanceFrame: false,
       typingTimer: null,
       clipPick: new Map(),
-      firstActEnter: true,
+      firstActEnter: startAct === 0,
       recordingAutoAdvance: opts.recordingAutoAdvance === true,
       choiceOfferToken: 0,
       choiceOfferStepIndex: -1,
@@ -3855,6 +4021,7 @@ function startSite(manifest) {
 
 
     $("#stage")?.focus();
+    startPlaybackCtrlSkipLoop();
     // 在开场背景和淡入之前请求首句配乐。门前选项尚未选择时，不抢播锚点的音乐。
     const opening = doc.acts[startAct];
     const first = opening?.steps?.[startStep];
@@ -3897,7 +4064,9 @@ function startSite(manifest) {
     playbackLiveTextTimer = null;
     clearTimeout(playbackLiveChoicesTimer);
     playbackLiveChoicesTimer = null;
+    stopPlaybackCtrlSkipLoop();
     pendingImages.clear();
+    playbackCtrlModifier = false;
     clearTimeout(choiceAdvanceTimer);
     choiceAdvanceTimer = null;
     stopTyping();
@@ -4138,7 +4307,7 @@ function startSite(manifest) {
       graphCache = undefined;
   
     const editGeneration = 0;
-    let playbackLiveTimer, choiceAdvanceTimer;
+    let playbackLiveTimer, playbackLiveTextTimer, playbackLiveChoicesTimer, choiceAdvanceTimer;
     const dialogVisualCatalog = () => catalog.dialogVisualSettings;
     const previewLanguage = () => siteLang;
     function resolveLanguage(values, lang) {
@@ -4153,7 +4322,14 @@ function startSite(manifest) {
     }
     const portraitTop = img => portraitTops[img.dataset.mediaKey] || [0.5, 1];
     const previewForStageTrigger = () => lastStagePreview;
-    const playbackStartPosition = () => ({ actIndex: 0, stepIndex: 0 });
+    let openMenuAfterPlaybackEnd = false;
+    let sitePlaybackJumpAct = null;
+    const sitePauseMenuBetweenActs = true;
+    const playbackStartPosition = () => {
+      const actIndex = sitePlaybackJumpAct ?? 0;
+      sitePlaybackJumpAct = null;
+      return { actIndex, stepIndex: 0 };
+    };
     const syncEditorToPlaybackStep = () => {};
     const mediaUrlStable = (guid, fileId) => media[mediaKey(guid, fileId)];
     const bgmUrl = guid => media[guid + ":" + pickBgmClipIndex(guid)];
@@ -4208,7 +4384,9 @@ function startSite(manifest) {
       English: "Replay", Japanese: "もう一度",
       Russian: "Ещё раз", Chinese_Traditional: "重新播放",
     };
-    let openMenuAfterPlaybackEnd = false;
+    function playableSiteActs() {
+      return (doc?.acts || []).map((act, i) => ({ act, i })).filter(({ act }) => act?.steps?.length);
+    }
     function updateActActionButtons() {
       if (!playback && openMenuAfterPlaybackEnd) {
         openMenuAfterPlaybackEnd = false;
@@ -4227,12 +4405,16 @@ function startSite(manifest) {
       document.title = $("#title").textContent = doc.title || "Story";
     }
     refreshStoryChrome();
-    begin.onclick = () => startPlayback();
+    begin.onclick = () => {
+      sitePlaybackJumpAct = null;
+      void startPlayback();
+    };
     siteDeferBgmUntilAdvance = true;
     siteBgmVolumeScale = 0.7;
     siteSfxVolumeScale = 1;
     const siteMenuBtn = $("#siteMenuBtn"), siteMenu = $("#siteMenu"), siteMenuStoryList = $("#siteMenuStoryList");
     const siteMenuStories = $("#siteMenuStories");
+    const siteMenuActs = $("#siteMenuActs"), siteMenuActList = $("#siteMenuActList");
     const siteMenuBgm = $("#siteMenuBgm"), siteMenuSfx = $("#siteMenuSfx");
     const menuBtnLabels = {
       English: "Menu (Esc)", Japanese: "メニュー (Esc)",
@@ -4254,6 +4436,14 @@ function startSite(manifest) {
       English: "Story", Japanese: "ストーリー",
       Russian: "Сюжет", Chinese_Traditional: "劇情",
     };
+    const menuActsTitles = {
+      English: "Acts", Japanese: "幕",
+      Russian: "Акты", Chinese_Traditional: "幕",
+    };
+    const currentActLabels = {
+      English: " (current)", Japanese: "（現在）",
+      Russian: " (текущий)", Chinese_Traditional: "（當前）",
+    };
     const currentStoryLabels = {
       English: " (current)", Japanese: "（現在）",
       Russian: " (текущий)", Chinese_Traditional: "（當前）",
@@ -4270,6 +4460,7 @@ function startSite(manifest) {
         $("#siteMenuBgmLabel").textContent = menuBgmLabels[siteLang] || "音乐";
         $("#siteMenuSfxLabel").textContent = menuSfxLabels[siteLang] || "音效";
         $("#siteMenuStoriesTitle").textContent = menuStoriesTitles[siteLang] || "剧情";
+        $("#siteMenuActsTitle").textContent = menuActsTitles[siteLang] || "幕";
       }
       for (const btn of siteLangList?.querySelectorAll("button[data-lang]") || []) {
         btn.classList.toggle("active", btn.dataset.lang === siteLang);
@@ -4320,7 +4511,8 @@ function startSite(manifest) {
       siteMenu.addEventListener("click", e => { if (e.target === siteMenu) closeSiteMenu(); });
       $("#siteMenuPanel")?.addEventListener("click", e => e.stopPropagation());
     }
-    if (siteMenuStories) siteMenuStories.hidden = !storyList.length;
+    if (siteMenuStories) siteMenuStories.hidden = storyList.length <= 1;
+    if (siteMenuActs) siteMenuActs.hidden = playableSiteActs().length <= 1;
     function applySiteBgmVolume() {
       const el = stageBgm();
       if (!el?.src) return;
@@ -4363,6 +4555,41 @@ function startSite(manifest) {
         btn.onclick = e => { e.stopPropagation(); activateStory(entry); };
         siteMenuStoryList.appendChild(btn);
       });
+      if (siteMenuStories) siteMenuStories.hidden = storyList.length <= 1;
+    }
+    function siteActLabel(act, index) {
+      return act?.title || `第${index + 1}幕`;
+    }
+    function renderSiteMenuActs() {
+      if (!siteMenuActList) return;
+      siteMenuActList.replaceChildren();
+      const entries = playableSiteActs();
+      const currentAct = playback?.actIndex ?? -1;
+      entries.forEach(({ act, i }) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const mark = i === currentAct ? (currentActLabels[siteLang] || "（当前）") : "";
+        btn.textContent = (i + 1) + ". " + siteActLabel(act, i) + mark;
+        btn.onclick = e => { e.stopPropagation(); void activateSiteAct(i); };
+        siteMenuActList.appendChild(btn);
+      });
+      if (siteMenuActs) siteMenuActs.hidden = entries.length <= 1;
+    }
+    async function siteBeginActPlayback(actIndex) {
+      const picked = playableSiteActs().find(entry => entry.i === actIndex);
+      if (!picked) return;
+      openMenuAfterPlaybackEnd = false;
+      closeSiteMenu();
+      if (playback) {
+        playback.finishing = false;
+        await enterPlaybackAct(actIndex, 0);
+        return;
+      }
+      sitePlaybackJumpAct = actIndex;
+      await startPlayback();
+    }
+    function activateSiteAct(actIndex) {
+      void siteBeginActPlayback(actIndex);
     }
     function closeSiteMenu() {
       if (siteMenu) siteMenu.hidden = true;
@@ -4371,6 +4598,7 @@ function startSite(manifest) {
       if (!siteMenu) return;
       applySiteMenuMode(opts.storiesOnly === true);
       renderSiteMenuStories();
+      renderSiteMenuActs();
       siteMenu.hidden = false;
     }
     function toggleSiteMenu() {
@@ -4381,6 +4609,7 @@ function startSite(manifest) {
     function activateStory(entry) {
       if (!entry) return;
       const same = entry.guid === activeStoryGuid;
+      openMenuAfterPlaybackEnd = false;
       closeSiteMenu();
       if (!same) {
         if (playback) stopPlayback(false);
@@ -4391,10 +4620,12 @@ function startSite(manifest) {
         portraitTops = entry.portraitTops || {};
         characterNames = entry.characterNames || {};
         refreshStoryChrome();
+        if (siteMenuActs) siteMenuActs.hidden = playableSiteActs().length <= 1;
       } else if (playback) {
         stopPlayback(false);
       }
-      startPlayback();
+      sitePlaybackJumpAct = null;
+      void startPlayback();
     }
     bindStageInteraction();
     // 竖屏手机先在可视区内横放整个舞台。浏览器真正切到横屏后自动取消旋转。

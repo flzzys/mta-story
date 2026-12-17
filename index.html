@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="data:,"><title>Story</title>
 <style>
@@ -291,10 +291,11 @@ button:hover{background:#ffe7b4}
 #siteMenuAudio label span{grid-column:1}
 #siteMenuAudio input[type=range]{grid-column:1/-1;width:100%;accent-color:#f8d17c}
 #siteMenuAudio output{font-variant-numeric:tabular-nums;color:#f8d17c88;font-size:.9em}
-#siteMenuStories h3{margin:0 0 .65rem;font-size:clamp(15px,1.8vw,20px);font-weight:600;color:#e8ecf4}
-#siteMenuStoryList{display:grid;gap:.65rem}
-#siteMenuStoryList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.75em 1em;font-size:clamp(15px,1.6vw,20px)}
-#siteMenuStoryList button:hover{background:#283042;border-color:#f8d17c88}
+#siteMenuStories h3,#siteMenuActs h3{margin:0 0 .65rem;font-size:clamp(15px,1.8vw,20px);font-weight:600;color:#e8ecf4}
+#siteMenuStoryList,#siteMenuActList{display:grid;gap:.65rem}
+#siteMenuStoryList button,#siteMenuActList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.75em 1em;font-size:clamp(15px,1.6vw,20px)}
+#siteMenuStoryList button:hover,#siteMenuActList button:hover{background:#283042;border-color:#f8d17c88}
+#siteMenuActs{margin-top:1.1rem}
 </style></head><body>
 
       <audio id="stageBgm" class="hidden-audio" preload="auto" playsinline webkit-playsinline></audio>
@@ -319,7 +320,7 @@ button:hover{background:#ffe7b4}
 <nav id="siteLeftNav" aria-label="站点">
 <div id="siteMenuRow">
 <button type="button" id="siteMenuBtn"></button>
-<div id="siteVersion" aria-label="版本">v963</div>
+<div id="siteVersion" aria-label="版本">v975</div>
 </div>
 <div id="siteLangWrap" hidden>
 <button type="button" id="siteLangBtn" aria-haspopup="true" aria-expanded="false" title="语言">🌐</button>
@@ -332,6 +333,7 @@ button:hover{background:#ffe7b4}
 <label><span id="siteMenuSfxLabel"></span><input type="range" id="siteMenuSfx" min="0" max="100" value="100"><output for="siteMenuSfx"></output></label>
 </section>
 <section id="siteMenuStories"><h3 id="siteMenuStoriesTitle"></h3><div id="siteMenuStoryList"></div></section>
+<section id="siteMenuActs"><h3 id="siteMenuActsTitle"></h3><div id="siteMenuActList"></div></section>
 </div></div>
 <div id="cover" hidden><h1 id="title"></h1><button id="begin"></button></div>
 <script src="story.js"></script><script src="player.js"></script></body></html>
