@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="data:,"><title>Story</title>
 <style>
@@ -244,14 +244,22 @@ body:not(.playback-active) .stage-choices .choice-btn:hover {
   font-family: "StoryDialog", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
   font-weight: 500;
   text-align: center;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: visible;
+  display: block;
+  overflow: hidden;
   white-space: normal;
   overflow-wrap: anywhere;
+  word-break: break-word;
   line-height: 1.15;
   background: rgba(26, 31, 41, 0.95);
+}
+.choice-measure-probe {
+  position: absolute !important;
+  left: -12000px !important;
+  top: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  height: auto !important;
+  min-height: 0 !important;
 }
 .choice-btn.hi {
   background: rgba(89, 71, 31, 0.98);
@@ -320,7 +328,7 @@ button:hover{background:#ffe7b4}
 <nav id="siteLeftNav" aria-label="站点">
 <div id="siteMenuRow">
 <button type="button" id="siteMenuBtn"></button>
-<div id="siteVersion" aria-label="版本">v980</div>
+<div id="siteVersion" aria-label="版本">v1235</div>
 </div>
 <div id="siteLangWrap" hidden>
 <button type="button" id="siteLangBtn" aria-haspopup="true" aria-expanded="false" title="语言">🌐</button>

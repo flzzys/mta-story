@@ -62,6 +62,18 @@
       getChoiceChild: (s, c) => choiceChild.get(`${s}:${c}`) ?? -1 };
   }
 
+  function listRootStepIndices(steps, nested) {
+    const out = [];
+    for (let i = 0; i < (steps?.length ?? 0); i++) {
+      if (!nested[i]) out.push(i);
+    }
+    return out;
+  }
+
+  function linkNext(from, to) {
+    if (from && to && !from.next.includes(to)) from.next.push(to);
+  }
+
   // 同一有向图既用于直接点选某句时选一条代表路径，也用于列出合流点其他来源的饰品。
   function graph(acts) {
     const byId = new Map(), at = [], incoming = new Map();
@@ -86,10 +98,29 @@
       return prev >= 0 ? prev : 0;
     }
 
+    function rootIsBranchLanding(actIndex, rootStepIndex) {
+      const id = (acts[actIndex]?.steps?.[rootStepIndex]?.id || "").trim();
+      if (!id) return false;
+      for (let ai = 0; ai < acts.length; ai++) {
+        for (const step of acts[ai]?.steps || []) {
+          if ((step?.nextStepId || "").trim() === id) return true;
+          for (const ch of step?.choices || []) {
+            if ((ch?.targetStepId || "").trim() === id) return true;
+          }
+        }
+        for (const loose of acts[ai]?.looseChoices || []) {
+          if ((loose?.targetStepId || "").trim() === id) return true;
+        }
+      }
+      return false;
+    }
+
     at.forEach((act, a) => {
       const steps = acts[a]?.steps || [];
       const looseList = acts[a]?.looseChoices || [];
-      const { nested } = buildStoryTreeLinks(steps, looseList);
+      const links = buildStoryTreeLinks(steps, looseList);
+      const { nested } = links;
+      at[a].links = links;
       const idToIdx = new Map();
       steps.forEach((st, i) => {
         const id = (st?.id || "").trim();
@@ -103,7 +134,12 @@
           : [step?.speakerGuid || step?.text || step?.displayText ? step?.nextStepId : ""];
         for (const id of targets) {
           let next = id && (act.ids.get(id) || byId.get(id));
-          if (!next || (next.a === a && next.s < s && !nested[s] && !nested[next.s])) next = linear;
+          if (!next || (next.a === a && next.s < s && !nested[s] && !nested[next.s])) {
+            const fall = linear;
+            if (fall && fall.a === a && s !== fall.s
+                && rootIsBranchLanding(a, s) && rootIsBranchLanding(a, fall.s)) next = null;
+            else next = fall;
+          }
           if (next && !node.next.includes(next)) node.next.push(next);
         }
         if (!nested[s]) linear = node;
@@ -117,7 +153,7 @@
         const anchorIdx = anchorId ? idToIdx.get(anchorId) : steps.length;
         const fromIdx = linearPredecessorIndex(steps, nested, anchorIdx ?? steps.length);
         const fromNode = act[fromIdx];
-        if (fromNode && targetNode && !fromNode.next.includes(targetNode)) fromNode.next.push(targetNode);
+        linkNext(fromNode, targetNode);
       }
     });
     const start = at[0]?.[0], parent = new Map(), queue = [];
@@ -129,6 +165,120 @@
         if (!parent.has(next)) { parent.set(next, queue[i]); queue.push(next); }
       }
     }
+    function pathToActEntry(actIndex) {
+      const roots = listRootStepIndices(acts[actIndex]?.steps, at[actIndex]?.links?.nested);
+      if (!roots.length) return [];
+      const entry = at[actIndex][roots[0]];
+      if (parent.has(entry)) {
+        const path = [];
+        for (let n = entry; n; n = parent.get(n)) path.push([n.a, n.s]);
+        return path.reverse();
+      }
+      if (actIndex <= 0) return [[actIndex, roots[0]]];
+      return pathToActEntry(actIndex - 1).concat([[actIndex, roots[0]]]);
+    }
+
+    function actHasParallelRootEndpoints(actIndex) {
+      const steps = acts[actIndex]?.steps || [];
+      const nested = at[actIndex]?.links?.nested;
+      const roots = listRootStepIndices(steps, nested);
+      return roots.length > 1 && roots.every((r) => rootIsBranchLanding(actIndex, r));
+    }
+
+    function pathThroughActRootChain(actIndex, stepIndex) {
+      const steps = acts[actIndex]?.steps || [];
+      const nested = at[actIndex]?.links?.nested;
+      if (!steps.length || nested?.[stepIndex]) return null;
+      if (actHasParallelRootEndpoints(actIndex)) return null;
+      const roots = listRootStepIndices(steps, nested);
+      const pos = roots.indexOf(stepIndex);
+      if (pos < 0) return null;
+      const segment = [];
+      for (let r = 0; r <= pos; r++) segment.push([actIndex, roots[r]]);
+      return pathToActEntry(actIndex).concat(segment.slice(1));
+    }
+
+    function resolveNestedBranchGate(links, stepIndex) {
+      let cur = stepIndex;
+      const guard = new Set();
+      while (cur >= 0 && guard.add(cur)) {
+        const owner = links?.choiceOwnerStep?.[cur] ?? -1;
+        if (owner >= 0) {
+          return {
+            owner,
+            choice: links.choiceOwnerChoice[cur],
+          };
+        }
+        cur = links?.nextParent?.[cur] ?? -1;
+      }
+      return null;
+    }
+
+    function resolveLooseBranchGate(actIndex, stepIndex) {
+      const steps = acts[actIndex]?.steps || [];
+      const looseList = acts[actIndex]?.looseChoices || [];
+      let cur = stepIndex;
+      const guard = new Set();
+      while (cur >= 0 && guard.add(cur)) {
+        const id = (steps[cur]?.id || "").trim();
+        for (const loose of looseList) {
+          if ((loose?.targetStepId || "").trim() !== id) continue;
+          const anchorId = (loose?.rootBeforeStepId || "").trim();
+          const gateIdx = anchorId ? steps.findIndex((st) => (st?.id || "").trim() === anchorId) : -1;
+          if (gateIdx >= 0) return { gateIdx, entryIdx: cur };
+        }
+        cur = at[actIndex]?.links?.nextParent?.[cur] ?? -1;
+      }
+      return null;
+    }
+
+    function pathThroughLooseBranch(actIndex, stepIndex) {
+      const gate = resolveLooseBranchGate(actIndex, stepIndex);
+      if (!gate) return null;
+      const prefix = pathTo(actIndex, gate.gateIdx);
+      const links = at[actIndex]?.links;
+      const branch = [];
+      let cur = gate.entryIdx;
+      const guard = new Set();
+      while (cur >= 0 && guard.add(cur)) {
+        branch.push([actIndex, cur]);
+        if (cur === stepIndex) return [...prefix, ...branch];
+        cur = links?.nextChild[cur] ?? -1;
+      }
+      return null;
+    }
+
+    function pathThroughNestedBranch(actIndex, stepIndex) {
+      const links = at[actIndex]?.links;
+      const gate = resolveNestedBranchGate(links, stepIndex);
+      if (!gate) return null;
+      const owner = gate.owner;
+      const prefix =
+        pathThroughActRootChain(actIndex, owner) || pathTo(actIndex, owner);
+      const branch = [];
+      let cur = links.getChoiceChild(owner, gate.choice);
+      const guard = new Set();
+      while (cur >= 0 && guard.add(cur)) {
+        branch.push([actIndex, cur]);
+        if (cur === stepIndex) return [...prefix, ...branch];
+        cur = links.nextChild[cur];
+      }
+      return null;
+    }
+
+    function bfsPathTo(node) {
+      const path = [];
+      for (let n = node; n; n = parent.get(n)) path.push([n.a, n.s]);
+      return path.reverse();
+    }
+
+    function pathReentersActFromJump(path, actIndex) {
+      let start = path.length;
+      while (start > 0 && path[start - 1][0] === actIndex) start--;
+      if (start <= 0) return false;
+      return path[start - 1][0] !== actIndex - 1;
+    }
+
     function pathTo(a, s) {
       const path = [];
       let node = at[a]?.[s];
@@ -140,8 +290,16 @@
         while (prev >= 0 && at[a][prev].nested) prev--;
         node = at[a][prev];
       }
-      for (let n = node; n; n = parent.get(n)) path.push([n.a, n.s]);
-      return path.reverse();
+      if (node && parent.has(node)) {
+        const bfs = bfsPathTo(node);
+        const local = pathThroughActRootChain(a, s);
+        if (local && !pathReentersActFromJump(bfs, a)) return local;
+        return bfs;
+      }
+      const branchPath = node?.nested ? pathThroughNestedBranch(a, s) : null;
+      const loosePath = pathThroughLooseBranch(a, s);
+      const rootPath = !node?.nested ? pathThroughActRootChain(a, s) : null;
+      return branchPath || loosePath || rootPath || [[a, s]];
     }
     return { pathTo, incoming, successors: (a, s) => at[a][s].next };
   }
@@ -251,26 +409,45 @@ function layoutChoiceButtons(texts, settings, highlightIndex = -1) {
   });
 }
 
-/** 浏览器舞台：按真实换行后的 scrollHeight 校正高度与纵向位置 */
+let measureProbe;
+
+function ensureChoiceMeasureProbe() {
+  if (typeof document === "undefined") return null;
+  if (measureProbe?.isConnected) return measureProbe;
+  measureProbe = document.createElement("div");
+  measureProbe.className = "choice-btn choice-measure-probe";
+  measureProbe.setAttribute("aria-hidden", "true");
+  const mount = document.getElementById("stageInner") || document.body;
+  mount.appendChild(measureProbe);
+  return measureProbe;
+}
+
+/** 在可见布局树中测量真实换行高度（勿在 display:none 的容器内量 scrollHeight） */
+function measureChoiceButtonDomHeight(text, width, fontSize, minHeight) {
+  const probe = ensureChoiceMeasureProbe();
+  if (!probe) {
+    return estimateChoiceButtonHeight(text, width, fontSize, minHeight);
+  }
+  const px = Math.max(8, Number(minHeight) || 56);
+  probe.style.width = `${width}px`;
+  probe.style.fontSize = `${fontSize}px`;
+  probe.style.minHeight = `${px}px`;
+  probe.style.height = "auto";
+  probe.textContent = text || "";
+  // offsetHeight/scrollHeight 为舞台坐标（1920 空间）；勿用 getBoundingClientRect（含舞台 scale）。
+  return Math.max(px, Math.ceil(Math.max(probe.offsetHeight, probe.scrollHeight)));
+}
+
+/** 浏览器舞台：按真实换行高度校正每项高度与纵向位置 */
 function reflowStageChoiceButtons(host, choices, settings) {
-  if (!host || !choices?.length) return choices;
+  if (!choices?.length) return choices;
   const { minHeight, gap, fontSize, min, max } = resolveVisualChoiceNumbers(settings);
   const centerY = (1 - (min.y + max.y) / 2) * REF_HEIGHT;
   const heights = [];
   for (let i = 0; i < choices.length; i++) {
     const c = choices[i];
-    const el = host.children[i];
-    let h = Math.max(minHeight, c.height || minHeight);
-    if (el) {
-      el.style.whiteSpace = "normal";
-      el.style.overflow = "visible";
-      el.style.height = "auto";
-      el.style.minHeight = `${minHeight}px`;
-      el.style.width = `${c.width}px`;
-      el.style.fontSize = `${c.fontSize ?? fontSize}px`;
-      if (el.textContent !== (c.text || "")) el.textContent = c.text || "";
-      h = Math.max(minHeight, Math.ceil(el.scrollHeight));
-    }
+    const fs = c.fontSize ?? fontSize;
+    const h = measureChoiceButtonDomHeight(c.text, c.width, fs, minHeight);
     heights.push(h);
     c.height = h;
   }
@@ -291,6 +468,7 @@ function reflowStageChoiceButtons(host, choices, settings) {
 const api = {
   CHOICE_LINE_HEIGHT,
   estimateChoiceButtonHeight,
+  measureChoiceButtonDomHeight,
   layoutChoiceButtons,
   reflowStageChoiceButtons,
   resolveChoiceLayoutWidth,
@@ -4157,6 +4335,7 @@ function startSite(manifest) {
       catalog?.dialogVisualSettings ||
       visualSettingsDraft ||
       defaultVisualSettingsDraft();
+    host.style.display = "block";
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
       const choiceIndex = c.index ?? i;
@@ -4214,6 +4393,13 @@ function startSite(manifest) {
       }
     }
     ChoiceLayout.reflowStageChoiceButtons(host, list, choiceSettings);
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      const el = host.children[i];
+      if (!el) continue;
+      el.style.top = `${c.top}px`;
+      el.style.height = `${c.height}px`;
+    }
 
     while (host.children.length > list.length) {
       const el = host.lastChild;
