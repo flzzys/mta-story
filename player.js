@@ -62,6 +62,33 @@
       getChoiceChild: (s, c) => choiceChild.get(`${s}:${c}`) ?? -1 };
   }
 
+  function resolveChoiceOwnerStep(links, stepIndex) {
+    let cur = stepIndex;
+    const guard = new Set();
+    while (cur >= 0 && guard.add(cur)) {
+      const owner = links?.choiceOwnerStep?.[cur] ?? -1;
+      if (owner >= 0) return owner;
+      cur = links?.nextParent?.[cur] ?? -1;
+    }
+    return -1;
+  }
+
+  /** 播放推进：独占 next 子链 → 嵌套分支合流 → 跳过 nested/门占位 */
+  function nextMainlineStepIndex(links, stepIndex, isStepHeld = () => false) {
+    const nested = links?.nested;
+    const n = nested?.length ?? 0;
+    if (stepIndex < 0) return 0;
+    const child = links?.nextChild?.[stepIndex] ?? -1;
+    if (child >= 0 && child < n) return child;
+    if (nested?.[stepIndex]) {
+      const owner = resolveChoiceOwnerStep(links, stepIndex);
+      if (owner >= 0 && owner !== stepIndex) stepIndex = owner;
+    }
+    let next = stepIndex + 1;
+    while (next < n && (nested[next] || isStepHeld(next))) next++;
+    return next;
+  }
+
   function listRootStepIndices(steps, nested) {
     const out = [];
     for (let i = 0; i < (steps?.length ?? 0); i++) {
@@ -310,7 +337,7 @@
   function resolvePreview(acts, a, s) {
     return collect(acts, graph(acts).pathTo(a, s));
   }
-  const api = { apply, buildStoryTreeLinks, graph, collect, resolvePreview };
+  const api = { apply, buildStoryTreeLinks, nextMainlineStepIndex, graph, collect, resolvePreview };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else globalThis.StoryAccessories = api;
 })();
@@ -730,7 +757,7 @@ function startSite(manifest) {
   /** 当前舞台最近一次完整预览帧，用于视觉设置里改气泡布局时不必重打 preview API */
   let lastStagePreview = null;
 
-  const { buildStoryTreeLinks } = StoryAccessories;
+  const { buildStoryTreeLinks, nextMainlineStepIndex } = StoryAccessories;
 
   function actStoryLinks(act) {
     return buildStoryTreeLinks(act?.steps || [], act?.looseChoices || []);
@@ -3871,12 +3898,12 @@ function startSite(manifest) {
     playback.waitingChoice = true;
     const preview = await fetchActPreview(act, playback.stepIndex, 0);
     if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
-      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      restoreAwaitingAdvanceAfterChoiceOfferAbort(offerToken);
       return;
     }
     const prevPortraits = await previousPortraits(act, playback.stepIndex, 0);
     if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
-      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      restoreAwaitingAdvanceAfterChoiceOfferAbort(offerToken);
       return;
     }
     await applyPreviewToStage(preview, {
@@ -3888,14 +3915,30 @@ function startSite(manifest) {
       prevPortraits,
     });
     if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
-      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      restoreAwaitingAdvanceAfterChoiceOfferAbort(offerToken);
       return;
     }
-    await updateChoices(preview.showChoices ? preview.choices || [] : [], step.choices, -1, {
+    const lang = previewLanguage();
+    const texts = step.choices.map((c, i) =>
+      resolveLanguage(c.values, lang) || c.text || c.displayText || `选项 ${i + 1}`,
+    );
+    let layout =
+      preview.showChoices && preview.choices?.length
+        ? preview.choices
+        : choiceLayoutFromVisualSettings(catalog?.dialogVisualSettings, step.choices.length, 0, texts);
+    if (!layout?.length) {
+      layout = choiceLayoutFromVisualSettings(
+        catalog?.dialogVisualSettings,
+        step.choices.length,
+        0,
+        texts,
+      );
+    }
+    await updateChoices(layout, step.choices, -1, {
       forceEnter: true,
     });
     if (serial !== playbackStepSerial || playback.choiceOfferToken !== offerToken) {
-      if (playback.choiceOfferToken === offerToken) playback.waitingChoice = false;
+      restoreAwaitingAdvanceAfterChoiceOfferAbort(offerToken);
       return;
     }
     $("#stageChoices").classList.add("playable");
@@ -3909,13 +3952,9 @@ function startSite(manifest) {
       return;
     }
     const links = actStoryLinks(act);
-    let next = playback.stepIndex + 1;
-    while (
-      next < act.steps.length &&
-      (links.nested[next] || isStepHeldForActEndLooseGate(act, playback.actIndex, next))
-    ) {
-      next++;
-    }
+    const next = nextMainlineStepIndex(links, playback.stepIndex, (i) =>
+      isStepHeldForActEndLooseGate(act, playback.actIndex, i),
+    );
     if (next < act.steps.length) {
       playback.stepIndex = next;
       await playPlaybackStep();
@@ -3993,8 +4032,30 @@ function startSite(manifest) {
     void advancePlaybackLinear();
   }
 
+  function restoreAwaitingAdvanceAfterChoiceOfferAbort(offerToken) {
+    if (!playback || playback.choiceOfferToken !== offerToken) return;
+    playback.waitingChoice = false;
+    playback.awaitingAdvance = true;
+    setAdvancePrompt(true);
+  }
+
   function advancePlaybackFromCurrent() {
-    if (!playback?.awaitingAdvance || playback.finishing || playback.waitingChoice || dialogTyping.isTyping) return;
+    if (playback?.finishing || dialogTyping.isTyping) return;
+    const actEarly = doc.acts?.[playback?.actIndex];
+    const stepEarly = actEarly?.steps?.[playback?.stepIndex];
+    const choiceHost = $("#stageChoices");
+    if (
+      playback?.waitingChoice &&
+      stepEarly?.choices?.length &&
+      (!choiceHost?.classList.contains("playable") || !choiceHost?.children?.length)
+    ) {
+      playback.waitingChoice = false;
+      playback.choiceOfferToken = 0;
+      playback.awaitingAdvance = true;
+      void showPlaybackChoices();
+      return;
+    }
+    if (!playback?.awaitingAdvance || playback.waitingChoice) return;
     if (playback.bgmDeferred) {
       playback.bgmDeferred = false;
       const act = doc.acts[playback.actIndex];
