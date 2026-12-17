@@ -2868,6 +2868,7 @@ function startSite(manifest) {
         document.addEventListener("visibilitychange", () => {
           if (document.visibilityState === "visible") unlock();
         });
+        bindBgmIosPauseRecovery();
       } catch { /* 使用媒体元素 */ }
     }
     return soundContext;
@@ -2881,23 +2882,44 @@ function startSite(manifest) {
     return /iPhone|iPad|iPod/i.test(navigator.userAgent);
   }
 
-  /** iOS 上元素经 Web Audio 增益时须静音；上下文未运行则退回元素直出，避免无声或播几秒后停。 */
+  /** iOS 上 BGM 经 Web Audio 路由时，上下文挂起会导致数秒后停播；直出时保持有声。 */
   function syncBgmIosElementOutput() {
     if (!bgmElementVolumeUnsupported()) return;
     const el = stageBgm();
     if (!el) return;
     if (bgmMediaGain) el.muted = soundContext?.state === "running";
+    else el.muted = false;
+  }
+
+  let bgmIosPauseRecoveryBound = false;
+  function bindBgmIosPauseRecovery() {
+    if (!bgmElementVolumeUnsupported() || bgmIosPauseRecoveryBound) return;
+    const el = stageBgm();
+    if (!el) return;
+    bgmIosPauseRecoveryBound = true;
+    el.addEventListener("pause", () => {
+      if (playback?.finishing || el.ended) return;
+      if (!playback?.currentBgmGuid || el.dataset.track !== playback.currentBgmGuid) return;
+      bgmPlayBlocked = true;
+    });
   }
 
   function retryBlockedBgmIfNeeded() {
     const el = stageBgm();
-    if (!bgmPlayBlocked || !playback?.currentBgmGuid || !el?.src || el.dataset.track !== playback.currentBgmGuid
-        || !el.paused || el.ended) return;
-    el.play().then(() => { bgmPlayBlocked = false; }).catch(() => {});
+    if (!playback?.currentBgmGuid || !el?.src || el.dataset.track !== playback.currentBgmGuid || el.ended) return;
+    if (!el.paused) {
+      bgmPlayBlocked = false;
+      return;
+    }
+    if (!bgmPlayBlocked && !bgmElementVolumeUnsupported()) return;
+    unlockShortSounds();
+    syncBgmIosElementOutput();
+    el.play().then(() => { bgmPlayBlocked = false; }).catch(() => { bgmPlayBlocked = true; });
   }
 
-  /** 移动浏览器（尤其 iOS）常忽略 media 元素的 volume，改由 Web Audio 增益控制。 */
+  /** 非 iOS：media 元素的 volume 不可靠时改由 Web Audio 增益；iOS 上 BGM 直出以免上下文挂起停播。 */
   function ensureBgmOutputGraph() {
+    if (bgmElementVolumeUnsupported()) return;
     const el = stageBgm();
     const ctx = ensureSoundContext();
     if (!el || !ctx || bgmMediaGain) return;
@@ -3134,6 +3156,7 @@ function startSite(manifest) {
   }
 
   async function tryPlayStepBgm(bgmGuid) {
+    bindBgmIosPauseRecovery();
     if (!playback || !bgmGuid || playback.currentBgmGuid === bgmGuid) return;
     const session = playback;
     playback.currentBgmGuid = bgmGuid;
@@ -3153,11 +3176,13 @@ function startSite(manifest) {
     el.dataset.track = bgmGuid;
     if (el.getAttribute("src") !== url) el.src = url;
     unlockShortSounds();
-    const ctx = soundContext;
-    if (ctx?.state === "suspended") {
-      try {
-        await ctx.resume();
-      } catch { /* 手势丢失时仍尝试 play */ }
+    if (!bgmElementVolumeUnsupported()) {
+      const ctx = soundContext;
+      if (ctx?.state === "suspended") {
+        try {
+          await ctx.resume();
+        } catch { /* 手势丢失时仍尝试 play */ }
+      }
     }
     syncBgmIosElementOutput();
     try {
