@@ -65,7 +65,8 @@
   function resolveChoiceOwnerStep(links, stepIndex) {
     let cur = stepIndex;
     const guard = new Set();
-    while (cur >= 0 && guard.add(cur)) {
+    while (cur >= 0 && !guard.has(cur)) {
+      guard.add(cur);
       const owner = links?.choiceOwnerStep?.[cur] ?? -1;
       if (owner >= 0) return owner;
       cur = links?.nextParent?.[cur] ?? -1;
@@ -89,14 +90,6 @@
     return next;
   }
 
-  function listRootStepIndices(steps, nested) {
-    const out = [];
-    for (let i = 0; i < (steps?.length ?? 0); i++) {
-      if (!nested[i]) out.push(i);
-    }
-    return out;
-  }
-
   function linkNext(from, to) {
     if (from && to && !from.next.includes(to)) from.next.push(to);
   }
@@ -114,73 +107,33 @@
       }));
       at[a].ids = ids;
     }
-    function linearPredecessorIndex(steps, nested, anchorIdx) {
-      if (anchorIdx >= (steps?.length ?? 0)) {
-        let last = (steps?.length ?? 0) - 1;
-        while (last >= 0 && nested[last]) last--;
-        return last >= 0 ? last : 0;
-      }
-      let prev = anchorIdx - 1;
-      while (prev >= 0 && nested[prev]) prev--;
-      return prev >= 0 ? prev : 0;
-    }
-
-    function rootIsBranchLanding(actIndex, rootStepIndex) {
-      const id = (acts[actIndex]?.steps?.[rootStepIndex]?.id || "").trim();
-      if (!id) return false;
-      for (let ai = 0; ai < acts.length; ai++) {
-        for (const step of acts[ai]?.steps || []) {
-          if ((step?.nextStepId || "").trim() === id) return true;
-          for (const ch of step?.choices || []) {
-            if ((ch?.targetStepId || "").trim() === id) return true;
-          }
-        }
-        for (const loose of acts[ai]?.looseChoices || []) {
-          if ((loose?.targetStepId || "").trim() === id) return true;
-        }
-      }
-      return false;
-    }
-
     at.forEach((act, a) => {
-      const steps = acts[a]?.steps || [];
-      const looseList = acts[a]?.looseChoices || [];
-      const links = buildStoryTreeLinks(steps, looseList);
+      const { steps = [], looseChoices = [], endLooseTailStepIds = [] } = acts[a] || {};
+      const links = buildStoryTreeLinks(steps, looseChoices);
       const { nested } = links;
-      at[a].links = links;
-      const idToIdx = new Map();
-      steps.forEach((st, i) => {
-        const id = (st?.id || "").trim();
-        if (id) idToIdx.set(id, i);
-      });
-      let linear = at[a + 1]?.[0];
-      for (let s = act.length - 1; s >= 0; s--) {
-        const node = act[s], step = node.step;
+      const lookup = id => id && (act.ids.get(id) || byId.get(id));
+      const tail = new Set(endLooseTailStepIds);
+      for (const [s, node] of act.entries()) {
+        const step = node.step;
         node.nested = nested[s];
-        const targets = step?.choices?.length ? step.choices.filter(Boolean).map(ch => ch.targetStepId)
+        const targets = step?.choices?.length
+          ? step.choices.filter(Boolean).map(ch => ch.targetStepId?.trim() || ch.rootBeforeStepId)
           : [step?.speakerGuid || step?.text || step?.displayText ? step?.nextStepId : ""];
         for (const id of targets) {
-          let next = id && (act.ids.get(id) || byId.get(id));
-          if (!next || (next.a === a && next.s < s && !nested[s] && !nested[next.s])) {
-            const fall = linear;
-            if (fall && fall.a === a && s !== fall.s
-                && rootIsBranchLanding(a, s) && rootIsBranchLanding(a, fall.s)) next = null;
-            else next = fall;
+          let next = lookup(id?.trim());
+          if (!next || (next.a === a && next.s < s && !nested[s] && !nested[next.s]))
+            next = act[nextMainlineStepIndex(links, s)];
+          // 门前分支继承实际前驱，不能提前执行门步骤的站场、离场或饰品指令。
+          if (!next || next.a === a) {
+            const anchor = !next || tail.has(next.step?.id) ? "" : next.step?.id;
+            for (const ch of looseChoices) {
+              if (!ch || (ch.rootBeforeStepId?.trim() || "") !== anchor) continue;
+              const target = ch.targetStepId?.trim() || (!anchor && endLooseTailStepIds[0]);
+              if (target) linkNext(node, lookup(target));
+            }
           }
-          if (next && !node.next.includes(next)) node.next.push(next);
+          linkNext(node, next || at[a + 1]?.[0]);
         }
-        if (!nested[s]) linear = node;
-      }
-      for (const loose of looseList) {
-        const targetId = (loose?.targetStepId || "").trim();
-        if (!targetId) continue;
-        const targetNode = act.ids.get(targetId) || byId.get(targetId);
-        if (!targetNode) continue;
-        const anchorId = (loose?.rootBeforeStepId || "").trim();
-        const anchorIdx = anchorId ? idToIdx.get(anchorId) : steps.length;
-        const fromIdx = linearPredecessorIndex(steps, nested, anchorIdx ?? steps.length);
-        const fromNode = act[fromIdx];
-        linkNext(fromNode, targetNode);
       }
     });
     const start = at[0]?.[0], parent = new Map(), queue = [];
@@ -192,141 +145,18 @@
         if (!parent.has(next)) { parent.set(next, queue[i]); queue.push(next); }
       }
     }
-    function pathToActEntry(actIndex) {
-      const roots = listRootStepIndices(acts[actIndex]?.steps, at[actIndex]?.links?.nested);
-      if (!roots.length) return [];
-      const entry = at[actIndex][roots[0]];
-      if (parent.has(entry)) {
-        const path = [];
-        for (let n = entry; n; n = parent.get(n)) path.push([n.a, n.s]);
-        return path.reverse();
-      }
-      if (actIndex <= 0) return [[actIndex, roots[0]]];
-      return pathToActEntry(actIndex - 1).concat([[actIndex, roots[0]]]);
-    }
-
-    function actHasParallelRootEndpoints(actIndex) {
-      const steps = acts[actIndex]?.steps || [];
-      const nested = at[actIndex]?.links?.nested;
-      const roots = listRootStepIndices(steps, nested);
-      return roots.length > 1 && roots.every((r) => rootIsBranchLanding(actIndex, r));
-    }
-
-    function pathThroughActRootChain(actIndex, stepIndex) {
-      const steps = acts[actIndex]?.steps || [];
-      const nested = at[actIndex]?.links?.nested;
-      if (!steps.length || nested?.[stepIndex]) return null;
-      if (actHasParallelRootEndpoints(actIndex)) return null;
-      const roots = listRootStepIndices(steps, nested);
-      const pos = roots.indexOf(stepIndex);
-      if (pos < 0) return null;
-      const segment = [];
-      for (let r = 0; r <= pos; r++) segment.push([actIndex, roots[r]]);
-      return pathToActEntry(actIndex).concat(segment.slice(1));
-    }
-
-    function resolveNestedBranchGate(links, stepIndex) {
-      let cur = stepIndex;
-      const guard = new Set();
-      while (cur >= 0 && guard.add(cur)) {
-        const owner = links?.choiceOwnerStep?.[cur] ?? -1;
-        if (owner >= 0) {
-          return {
-            owner,
-            choice: links.choiceOwnerChoice[cur],
-          };
-        }
-        cur = links?.nextParent?.[cur] ?? -1;
-      }
-      return null;
-    }
-
-    function resolveLooseBranchGate(actIndex, stepIndex) {
-      const steps = acts[actIndex]?.steps || [];
-      const looseList = acts[actIndex]?.looseChoices || [];
-      let cur = stepIndex;
-      const guard = new Set();
-      while (cur >= 0 && guard.add(cur)) {
-        const id = (steps[cur]?.id || "").trim();
-        for (const loose of looseList) {
-          if ((loose?.targetStepId || "").trim() !== id) continue;
-          const anchorId = (loose?.rootBeforeStepId || "").trim();
-          const gateIdx = anchorId ? steps.findIndex((st) => (st?.id || "").trim() === anchorId) : -1;
-          if (gateIdx >= 0) return { gateIdx, entryIdx: cur };
-        }
-        cur = at[actIndex]?.links?.nextParent?.[cur] ?? -1;
-      }
-      return null;
-    }
-
-    function pathThroughLooseBranch(actIndex, stepIndex) {
-      const gate = resolveLooseBranchGate(actIndex, stepIndex);
-      if (!gate) return null;
-      const prefix = pathTo(actIndex, gate.gateIdx);
-      const links = at[actIndex]?.links;
-      const branch = [];
-      let cur = gate.entryIdx;
-      const guard = new Set();
-      while (cur >= 0 && guard.add(cur)) {
-        branch.push([actIndex, cur]);
-        if (cur === stepIndex) return [...prefix, ...branch];
-        cur = links?.nextChild[cur] ?? -1;
-      }
-      return null;
-    }
-
-    function pathThroughNestedBranch(actIndex, stepIndex) {
-      const links = at[actIndex]?.links;
-      const gate = resolveNestedBranchGate(links, stepIndex);
-      if (!gate) return null;
-      const owner = gate.owner;
-      const prefix =
-        pathThroughActRootChain(actIndex, owner) || pathTo(actIndex, owner);
-      const branch = [];
-      let cur = links.getChoiceChild(owner, gate.choice);
-      const guard = new Set();
-      while (cur >= 0 && guard.add(cur)) {
-        branch.push([actIndex, cur]);
-        if (cur === stepIndex) return [...prefix, ...branch];
-        cur = links.nextChild[cur];
-      }
-      return null;
-    }
-
-    function bfsPathTo(node) {
-      const path = [];
-      for (let n = node; n; n = parent.get(n)) path.push([n.a, n.s]);
-      return path.reverse();
-    }
-
-    function pathReentersActFromJump(path, actIndex) {
-      let start = path.length;
-      while (start > 0 && path[start - 1][0] === actIndex) start--;
-      if (start <= 0) return false;
-      return path[start - 1][0] !== actIndex - 1;
-    }
-
     function pathTo(a, s) {
       const path = [];
       let node = at[a]?.[s];
-      // 直接预览被跳过的主线草稿时，从同幕上一句主线继承站场。
-      // 只补预览路径，不把草稿加入播放图，也不混入相邻的选项分支。
+      // 被跳过的主线草稿只在点选预览时补前驱，不改变实际播放图。
       while (node && !parent.has(node) && !node.nested) {
         path.push([a, node.s]);
         let prev = node.s - 1;
         while (prev >= 0 && at[a][prev].nested) prev--;
         node = at[a][prev];
       }
-      if (node && parent.has(node)) {
-        const bfs = bfsPathTo(node);
-        const local = pathThroughActRootChain(a, s);
-        if (local && !pathReentersActFromJump(bfs, a)) return local;
-        return bfs;
-      }
-      const branchPath = node?.nested ? pathThroughNestedBranch(a, s) : null;
-      const loosePath = pathThroughLooseBranch(a, s);
-      const rootPath = !node?.nested ? pathThroughActRootChain(a, s) : null;
-      return branchPath || loosePath || rootPath || [[a, s]];
+      for (; node; node = parent.get(node)) path.push([node.a, node.s]);
+      return path.reverse();
     }
     return { pathTo, incoming, successors: (a, s) => at[a][s].next };
   }
@@ -772,50 +602,11 @@ function startSite(manifest) {
     return graphCache;
   }
 
-  function enrichReplayForLooseBranchPortraits(act, stepIndex, replay) {
-    const steps = act?.steps || [];
-    const looseList = act?.looseChoices || [];
-    if (!replay?.length || stepIndex < 0) return replay;
-    const links = actStoryLinks(act);
-    for (const loose of looseList) {
-      const tid = (loose?.targetStepId || "").trim();
-      if (!tid) continue;
-      let cur = steps.findIndex((st) => (st?.id || "").trim() === tid);
-      if (cur < 0) continue;
-      let onBranch = false;
-      const guard = new Set();
-      while (cur >= 0 && !guard.has(cur)) {
-        guard.add(cur);
-        if (cur === stepIndex) {
-          onBranch = true;
-          break;
-        }
-        cur = links.nextChild[cur];
-      }
-      if (!onBranch) continue;
-      const anchorId = (loose?.rootBeforeStepId || "").trim();
-      const gateIdx = anchorId ? steps.findIndex((st) => (st?.id || "").trim() === anchorId) : -1;
-      if (gateIdx < 0 || replay.includes(gateIdx)) return replay;
-      const out = [...replay];
-      const at = out.indexOf(stepIndex);
-      if (at < 0) {
-        out.push(gateIdx);
-        if (!out.includes(stepIndex)) out.push(stepIndex);
-      } else {
-        out.splice(at, 0, gateIdx);
-      }
-      return out;
-    }
-    return replay;
-  }
-
   function canonicalVisit(a, s) {
     const path = storyGraph().pathTo(a, s);
     let first = path.length;
     while (first > 0 && path[first - 1][0] === a) first--;
-    const act = doc?.acts?.[a];
-    let replay = path.slice(first).map(([, index]) => index);
-    replay = enrichReplayForLooseBranchPortraits(act, s, replay);
+    const replay = path.slice(first).map(([, index]) => index);
     return {
       a,
       s,
@@ -829,19 +620,6 @@ function startSite(manifest) {
     return live?.a === a && live.s === s ? live : canonicalVisit(a, s);
   }
 
-  /** 从孤立选项门跳入衍生句时，回放里补上锚点句的 portraitOps（门本身未播放） */
-  function visitWithLooseBranchPortraits(visit, actIndex, stepIndex) {
-    if (!visit || visit.a !== actIndex || visit.s !== stepIndex || !playback) return visit;
-    const gate = playback.pendingPortraitGateStepIndex ?? -1;
-    if (gate < 0) return visit;
-    playback.pendingPortraitGateStepIndex = -1;
-    const rep = [...(visit.replay || [])];
-    if (rep.includes(gate)) return visit;
-    const merged = rep[rep.length - 1] === stepIndex ? rep.slice(0, -1) : [...rep];
-    merged.push(gate);
-    if (merged[merged.length - 1] !== stepIndex) merged.push(stepIndex);
-    return { ...visit, replay: merged };
-  }
 
 
   function ensureLooseChoices(act) {
@@ -1020,11 +798,6 @@ function startSite(manifest) {
   function finishPlaybackStepChoicePick(choice) {
     if (!playback) return;
     const act = doc.acts?.[playback.actIndex];
-    const anchorId = (choice?.rootBeforeStepId || "").trim();
-    if (anchorId && act?.steps?.length) {
-      const gateIdx = act.steps.findIndex((s) => (s?.id || "").trim() === anchorId);
-      if (gateIdx >= 0) playback.pendingPortraitGateStepIndex = gateIdx;
-    }
     playback.waitingChoice = false;
     playback.choiceOfferToken = 0;
     const resolved = act ? resolveStepChoicePlaybackTarget(act, playback.stepIndex, choice) : "";
@@ -1038,7 +811,7 @@ function startSite(manifest) {
         void advancePlaybackLinear();
         return;
       }
-      jumpPlaybackOrNext(resolved, { fromLooseChoice: !!anchorId });
+      jumpPlaybackOrNext(resolved, { fromLooseChoice: !!choice?.rootBeforeStepId?.trim() });
     } else void advancePlaybackLinear();
   }
 
@@ -3584,7 +3357,6 @@ function startSite(manifest) {
     if (!act?.steps?.length) return;
     playback.actIndex = actIndex;
     playback.stepIndex = Math.max(0, Math.min(stepIndex, act.steps.length - 1));
-    playback.visit = canonicalVisit(actIndex, playback.stepIndex);
     playback.looseBeforeStepIndex = -1;
     playback.looseAtEnd = false;
     playback.waitingChoice = false;
@@ -3625,6 +3397,7 @@ function startSite(manifest) {
 
     const actChanged = session.actIndex !== actIndex;
     if (actChanged) {
+      playback.lastPlayedStepIndex = -1;
       playback.shownLooseGates = new Set();
     }
 
@@ -3724,8 +3497,7 @@ function startSite(manifest) {
     void applyPlaybackStepBgm(step).catch(e => console.warn("配乐加载失败", e));
     warmPlaybackWindow(a, s);
     if (serial !== playbackStepSerial) return;
-    const previewVisitForStage = visitWithLooseBranchPortraits(playback.visit, a, playback.stepIndex);
-    const preview = await fetchActPreview(act, playback.stepIndex, -1, previewVisitForStage);
+    const preview = await fetchActPreview(act, playback.stepIndex, -1, playback.visit);
     if (serial !== playbackStepSerial) return;
     const display = preview.dialog?.text ?? (step.text || step.displayText || "");
 
@@ -3853,11 +3625,6 @@ function startSite(manifest) {
     }
     const looseJump = { fromLooseChoice: true };
     if (resolvedTarget) {
-      if (gateStep >= 0) playback.pendingPortraitGateStepIndex = gateStep;
-      else if (atEnd) {
-        const lp = playback.lastPlayedStepIndex ?? -1;
-        if (lp >= 0) playback.pendingPortraitGateStepIndex = lp;
-      }
       jumpPlaybackOrNext(resolvedTarget, looseJump);
       return;
     }
@@ -4261,7 +4028,6 @@ function startSite(manifest) {
       stepIndex: startStep,
       shownLooseGates: new Set(),
       lastPlayedStepIndex: -1,
-      pendingPortraitGateStepIndex: -1,
       looseBeforeStepIndex: -1,
       looseAtEnd: false,
       looseChoicePicking: false,
@@ -4330,7 +4096,7 @@ function startSite(manifest) {
     playbackLiveChoicesTimer = null;
     stopPlaybackCtrlSkipLoop();
     pendingImages.clear();
-    playbackCtrlModifier = false;
+    // 连播下一段剧情时 Ctrl 可能仍按住，由全局 keyup 和 blur 负责释放。
     clearTimeout(choiceAdvanceTimer);
     choiceAdvanceTimer = null;
     stopTyping();
@@ -4945,7 +4711,7 @@ function startSite(manifest) {
         return;
       }
       if (!playback) return;
-      if (e.key === "Enter" || e.key === " ") {
+      if (e.key === " ") {
         e.preventDefault();
         onPlaybackPointer();
       }
