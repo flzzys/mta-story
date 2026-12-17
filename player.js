@@ -98,6 +98,7 @@
       let linear = at[a + 1]?.[0];
       for (let s = act.length - 1; s >= 0; s--) {
         const node = act[s], step = node.step;
+        node.nested = nested[s];
         const targets = step?.choices?.length ? step.choices.filter(Boolean).map(ch => ch.targetStepId)
           : [step?.speakerGuid || step?.text || step?.displayText ? step?.nextStepId : ""];
         for (const id of targets) {
@@ -130,7 +131,16 @@
     }
     function pathTo(a, s) {
       const path = [];
-      for (let n = at[a]?.[s]; n; n = parent.get(n)) path.push([n.a, n.s]);
+      let node = at[a]?.[s];
+      // 直接预览被跳过的主线草稿时，从同幕上一句主线继承站场。
+      // 只补预览路径，不把草稿加入播放图，也不混入相邻的选项分支。
+      while (node && !parent.has(node) && !node.nested) {
+        path.push([a, node.s]);
+        let prev = node.s - 1;
+        while (prev >= 0 && at[a][prev].nested) prev--;
+        node = at[a][prev];
+      }
+      for (let n = node; n; n = parent.get(n)) path.push([n.a, n.s]);
       return path.reverse();
     }
     return { pathTo, incoming, successors: (a, s) => at[a][s].next };
@@ -2553,6 +2563,14 @@ function startSite(manifest) {
     };
   }
 
+  function storyEndActFadeOutDuration() {
+    const cfg = actBackgroundFadeCfg();
+    const vis = dialogVisualCatalog();
+    const mult = Number(vis.storyEndActFadeDurationMultiplier);
+    const m = Number.isFinite(mult) ? Math.max(0, mult) : 3;
+    return cfg.duration * m;
+  }
+
   function ensureStageActFade() {
     const el = $("#stageActFade");
     if (!el) return null;
@@ -3848,10 +3866,11 @@ function startSite(manifest) {
     playback.awaitingAdvance = false;
     const session = playback;
     const fadeCfg = actBackgroundFadeCfg();
-    if (fadeCfg.enabled && fadeCfg.duration > 0) {
+    const fadeOutSec = storyEndActFadeOutDuration();
+    if (fadeCfg.enabled && fadeOutSec > 0) {
       await Promise.all([
-        fadeStageActOverlay(1, fadeCfg.duration),
-        fadeOutStoryBgm(fadeCfg.duration, session),
+        fadeStageActOverlay(1, fadeOutSec),
+        fadeOutStoryBgm(fadeOutSec, session),
       ]);
       if (playback !== session) return;
     }
