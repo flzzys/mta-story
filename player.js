@@ -158,135 +158,146 @@
 })();
 
 
-/** 立绘「移动到左/右/中」触发后的站场布局持久化（与 app.js 预览动画公式一致）。 */
-(function (root, factory) {
-  const api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
-  root.PortraitMoveStage = api;
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  const REF_W = 1920;
-  const PORTRAIT_POS_OFFSET_X = 668;
-  const PORTRAIT_POS_SCALE = 0.695151;
-  const MOVE_LEFT = 6;
-  const MOVE_RIGHT = 7;
-  const MOVE_CENTER = 10;
+/** 与 StoryDialogVisualSettings.EstimateChoiceButtonHeight / 舞台选项布局一致 */
+const CHOICE_LINE_HEIGHT = 1.15;
+const CHOICE_HORIZONTAL_PADDING = 24;
+const CHOICE_VERTICAL_PADDING = 16;
+const REF_WIDTH = 1920;
+const REF_HEIGHT = 1080;
 
-  function isMoveTrigger(trigger) {
-    const t = Number(trigger) || 0;
-    return t === MOVE_LEFT || t === MOVE_RIGHT || t === MOVE_CENTER;
-  }
+function choiceCharWidth(ch, fontSize) {
+  if (ch === "\n") return 0;
+  const code = ch.codePointAt(0);
+  const cjk =
+    (code >= 0x3000 && code <= 0x9fff) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xff00 && code <= 0xffef);
+  return cjk ? fontSize : fontSize * 0.55;
+}
 
-  function stageSpeech(step) {
-    return !!(step?.speakerGuid || step?.text || step?.displayText);
-  }
-
-  function portraitCenterXFromStageState(state, characterGuid, settings, stage, skins) {
-    const side = Number(state?.side) || 0;
-    const sign = side === 2 ? -1 : side === 4 ? 1 : 0;
-    const skin = skins?.get?.(characterGuid);
-    const illX = Number(skin?.illustrationOffset?.x || 0);
-    const scale = stage?.portraitScale ?? 1;
-    const sideOffset = settings?.sideOffsetFromCenter ?? 668;
-    return (
-      (stage?.centerX ?? REF_W / 2)
-      + sign * sideOffset
-      + (illX + (Number(state?.offsetX) || 0)) * scale
-    );
-  }
-
-  function portraitTargetCenterXForMove(state, characterGuid, trigger, settings, stage, skins) {
-    const t = Number(trigger) || 0;
-    if (t === MOVE_CENTER) return REF_W / 2;
-    const fromCenter =
-      settings?.portraitMoveToSideOffsetFromCenter ?? settings?.sideOffsetFromCenter ?? 668;
-    const centerBase = PORTRAIT_POS_OFFSET_X / PORTRAIT_POS_SCALE;
-    const leftBase = (PORTRAIT_POS_OFFSET_X - fromCenter) / PORTRAIT_POS_SCALE;
-    const rightBase = (PORTRAIT_POS_OFFSET_X + fromCenter) / PORTRAIT_POS_SCALE;
-    const currentCenterX = portraitCenterXFromStageState(
-      state,
-      characterGuid,
-      settings,
-      stage,
-      skins,
-    );
-    const currentLocalX =
-      (currentCenterX - REF_W / 2 + PORTRAIT_POS_OFFSET_X) / PORTRAIT_POS_SCALE;
-    let currentSideBase = centerBase;
-    let minDist = Infinity;
-    for (const base of [centerBase, leftBase, rightBase]) {
-      const d = Math.abs(currentLocalX - base);
-      if (d < minDist) {
-        minDist = d;
-        currentSideBase = base;
-      }
+function estimateWrappedLineCount(text, innerWidth, fontSize) {
+  const raw = String(text ?? "");
+  if (!raw) return 1;
+  let lines = 0;
+  for (const paragraph of raw.split("\n")) {
+    if (!paragraph) {
+      lines += 1;
+      continue;
     }
-    const targetSideBase = t === MOVE_LEFT ? leftBase : rightBase;
-    const targetLocalX = currentLocalX - currentSideBase + targetSideBase;
-    return REF_W / 2 - PORTRAIT_POS_OFFSET_X + targetLocalX * PORTRAIT_POS_SCALE;
-  }
-
-  function centerXToStageState(state, targetCenterX, trigger, characterGuid, settings, stage, skins) {
-    const t = Number(trigger) || 0;
-    const side = t === MOVE_LEFT ? 2 : t === MOVE_RIGHT ? 4 : 0;
-    const skin = skins?.get?.(characterGuid);
-    const illX = Number(skin?.illustrationOffset?.x || 0);
-    const scale = stage?.portraitScale ?? 1;
-    const sign = side === 2 ? -1 : side === 4 ? 1 : 0;
-    const sideOffset = settings?.sideOffsetFromCenter ?? 668;
-    const baseCenter = stage?.centerX ?? REF_W / 2;
-    state.side = side;
-    state.offsetX = (targetCenterX - baseCenter - sign * sideOffset) / scale - illX;
-  }
-
-  function applyMoveTriggerToState(state, trigger, characterGuid, settings, stage, skins) {
-    if (!state || state.visible === false || !isMoveTrigger(trigger)) return;
-    const targetCenterX = portraitTargetCenterXForMove(
-      state,
-      characterGuid,
-      trigger,
-      settings,
-      stage,
-      skins,
-    );
-    centerXToStageState(state, targetCenterX, trigger, characterGuid, settings, stage, skins);
-  }
-
-  function applyMoveTriggersFromStep(step, map, settings, stage, skins) {
-    if (!stageSpeech(step) || !map) return;
-    if (step.portraitOps?.length) {
-      for (const op of step.portraitOps) {
-        if (!op?.characterGuid || op.visible === false) continue;
-        const trigger = op.portraitTrigger;
-        if (!isMoveTrigger(trigger)) continue;
-        const state = map.get(op.characterGuid);
-        if (state) applyMoveTriggerToState(state, trigger, op.characterGuid, settings, stage, skins);
-      }
+    let lineW = 0;
+    let paraLines = 1;
+    for (const ch of paragraph) {
+      const w = choiceCharWidth(ch, fontSize);
+      if (lineW + w > innerWidth && lineW > 0) {
+        paraLines += 1;
+        lineW = w;
+      } else lineW += w;
     }
-    const stepTrigger = step.portraitTrigger;
-    if (!isMoveTrigger(stepTrigger)) return;
-    const speaker = step.speakerGuid;
-    if (!speaker) {
-      for (const [guid, state] of map) {
-        applyMoveTriggerToState(state, stepTrigger, guid, settings, stage, skins);
-      }
-      return;
-    }
-    const state = map.get(speaker);
-    if (state) applyMoveTriggerToState(state, stepTrigger, speaker, settings, stage, skins);
+    lines += paraLines;
   }
+  return Math.max(1, lines);
+}
 
+function resolveVisualChoiceNumbers(settings) {
+  const vs = settings || {};
   return {
-    MOVE_LEFT,
-    MOVE_RIGHT,
-    MOVE_CENTER,
-    isMoveTrigger,
-    stageSpeech,
-    portraitCenterXFromStageState,
-    portraitTargetCenterXForMove,
-    applyMoveTriggerToState,
-    applyMoveTriggersFromStep,
+    minHeight: vs.choiceButtonHeight ?? 56,
+    gap: vs.choiceSpacing ?? 12,
+    fontSize: vs.choiceFontSize ?? 22,
+    min: vs.choiceAreaAnchorMin || { x: 0.18, y: 0.32 },
+    max: vs.choiceAreaAnchorMax || { x: 0.82, y: 0.62 },
+    configuredWidth: vs.choiceButtonWidth ?? 0,
+    pad: vs.choicePadding ?? 12,
   };
-});
+}
+
+function resolveChoiceLayoutWidth(settings) {
+  const { min, max, configuredWidth, pad } = resolveVisualChoiceNumbers(settings);
+  if (configuredWidth > 0) return configuredWidth;
+  return Math.max(1, (max.x - min.x) * REF_WIDTH - pad * 2);
+}
+
+function estimateChoiceButtonHeight(text, width, fontSize, minHeight) {
+  const min = Math.max(8, Number(minHeight) || 56);
+  const inner = Math.max(1, width - CHOICE_HORIZONTAL_PADDING);
+  const lines = estimateWrappedLineCount(text, inner, fontSize);
+  const contentH = lines * fontSize * CHOICE_LINE_HEIGHT;
+  return Math.max(min, Math.ceil(contentH + CHOICE_VERTICAL_PADDING));
+}
+
+function layoutChoiceButtons(texts, settings, highlightIndex = -1) {
+  const labels = Array.isArray(texts) ? texts : [];
+  const { minHeight, gap, fontSize, min, max } = resolveVisualChoiceNumbers(settings);
+  const width = resolveChoiceLayoutWidth(settings);
+  const centerX = (min.x + max.x) * (REF_WIDTH / 2);
+  const centerY = (1 - (min.y + max.y) / 2) * REF_HEIGHT;
+  const heights = labels.map((t) => estimateChoiceButtonHeight(t, width, fontSize, minHeight));
+  const totalH = heights.reduce((s, h) => s + h, 0) + Math.max(0, labels.length - 1) * gap;
+  let top = centerY - totalH / 2;
+  return labels.map((text, index) => {
+    const height = heights[index];
+    const row = {
+      index,
+      text: text ?? "",
+      highlighted: index === highlightIndex,
+      left: centerX - width / 2,
+      top,
+      width,
+      height,
+      fontSize,
+    };
+    top += height + gap;
+    return row;
+  });
+}
+
+/** 浏览器舞台：按真实换行后的 scrollHeight 校正高度与纵向位置 */
+function reflowStageChoiceButtons(host, choices, settings) {
+  if (!host || !choices?.length) return choices;
+  const { minHeight, gap, fontSize, min, max } = resolveVisualChoiceNumbers(settings);
+  const centerY = (1 - (min.y + max.y) / 2) * REF_HEIGHT;
+  const heights = [];
+  for (let i = 0; i < choices.length; i++) {
+    const c = choices[i];
+    const el = host.children[i];
+    let h = Math.max(minHeight, c.height || minHeight);
+    if (el) {
+      el.style.whiteSpace = "normal";
+      el.style.overflow = "visible";
+      el.style.height = "auto";
+      el.style.minHeight = `${minHeight}px`;
+      el.style.width = `${c.width}px`;
+      el.style.fontSize = `${c.fontSize ?? fontSize}px`;
+      if (el.textContent !== (c.text || "")) el.textContent = c.text || "";
+      h = Math.max(minHeight, Math.ceil(el.scrollHeight));
+    }
+    heights.push(h);
+    c.height = h;
+  }
+  const totalH = heights.reduce((s, h) => s + h, 0) + Math.max(0, heights.length - 1) * gap;
+  let top = centerY - totalH / 2;
+  for (let i = 0; i < choices.length; i++) {
+    choices[i].top = top;
+    top += heights[i] + gap;
+    const el = host.children[i];
+    if (el) {
+      el.style.top = `${choices[i].top}px`;
+      el.style.height = `${choices[i].height}px`;
+    }
+  }
+  return choices;
+}
+
+const api = {
+  CHOICE_LINE_HEIGHT,
+  estimateChoiceButtonHeight,
+  layoutChoiceButtons,
+  reflowStageChoiceButtons,
+  resolveChoiceLayoutWidth,
+};
+
+if (typeof module !== "undefined" && module.exports) module.exports = api;
+else globalThis.ChoiceLayout = api;
 (() => {
 
   const DEFAULT_WEIGHT = 1 / 3;
@@ -851,43 +862,36 @@ function startSite(manifest) {
     return `${actIndex}:end`;
   }
 
-  function choiceLayoutFromVisualSettings(settings, count, highlightIndex = -1) {
+  function choiceLayoutFromVisualSettings(settings, count, highlightIndex = -1, texts) {
     const vs = settings || catalog?.dialogVisualSettings || defaultVisualSettingsDraft();
-    const h = vs.choiceButtonHeight ?? 56;
-    const gap = vs.choiceSpacing ?? 12;
-    const min = vs.choiceAreaAnchorMin || { x: 0.18, y: 0.32 };
-    const max = vs.choiceAreaAnchorMax || { x: 0.82, y: 0.62 };
-    const w = vs.choiceButtonWidth || (max.x - min.x) * 1920;
-    const centerX = (min.x + max.x) * 960;
-    const centerY = (1 - (min.y + max.y) / 2) * 1080;
-    return Array.from({ length: count }, (_, i) => ({
-      index: i,
-      text: "",
-      highlighted: i === highlightIndex,
-      left: centerX - w / 2,
-      top: centerY - (count * h + Math.max(0, count - 1) * gap) / 2 + i * (h + gap),
-      width: w,
-      height: h,
-      fontSize: vs.choiceFontSize ?? 22,
-    }));
+    const labels =
+      texts ??
+      Array.from({ length: count }, (_, i) => `选项 ${i + 1}`);
+    return ChoiceLayout.layoutChoiceButtons(labels, vs, highlightIndex);
   }
 
   function buildLooseChoiceStagePayload(act, entries, highlightLooseIndex = -1, lang) {
     lang ||= previewLanguage();
-    const layout = choiceLayoutFromVisualSettings(catalog?.dialogVisualSettings, entries.length, -1);
     const models = entries.map((e, i) => {
       const text =
         resolveLanguage(e.choice?.values, lang) ||
         e.choice?.text ||
         e.choice?.displayText ||
         `选项 ${i + 1}`;
-      layout[i].text = text;
-      layout[i].highlighted = highlightLooseIndex >= 0 && e.looseIndex === highlightLooseIndex;
       return {
         looseIndex: e.looseIndex,
         targetStepId: e.choice?.targetStepId || "",
         text,
       };
+    });
+    const layout = choiceLayoutFromVisualSettings(
+      catalog?.dialogVisualSettings,
+      models.length,
+      -1,
+      models.map((m) => m.text),
+    );
+    layout.forEach((row, i) => {
+      row.highlighted = highlightLooseIndex >= 0 && entries[i].looseIndex === highlightLooseIndex;
     });
     return { layout, models };
   }
@@ -919,11 +923,6 @@ function startSite(manifest) {
 
   let playback = null;
   let playbackStepSerial = 0;
-  let playbackCtrlModifier = false;
-  let playbackCtrlSkipRaf = null;
-  let playbackCtrlSkipTimer = 0;
-  let playbackCtrlSkipLastTs = 0;
-  let playbackCtrlSkipModifierBound = false;
   const dialogTyping = {
     timer: null,
     isTyping: false,
@@ -3445,7 +3444,7 @@ function startSite(manifest) {
         playback.shownLooseGates.add(gateKey);
         const offered = await showPlaybackLooseChoices({ stepIndex: playback.stepIndex, atEnd: false });
         if (serial !== playbackStepSerial) {
-          // Ctrl 即时选分支会先行 playPlaybackStep 并递增 serial；门已消费，不能删掉 shown 标记。
+          // 选项即时选取会先行 playPlaybackStep 并递增 serial；门已消费，不能删掉 shown 标记。
           if (!offered) playback.shownLooseGates.delete(gateKey);
           return;
         }
@@ -3501,7 +3500,6 @@ function startSite(manifest) {
       if (!display && step.choices?.length) {
         playback.awaitingAdvance = false;
         setAdvancePrompt(false);
-        if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
         await showPlaybackChoices();
       }
     } else if (step.choices?.length) {
@@ -3513,7 +3511,6 @@ function startSite(manifest) {
       });
       syncEditorToPlaybackStep();
       if (serial !== playbackStepSerial) return;
-      if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
       await showPlaybackChoices();
     } else {
       playback.lastPlayedStepIndex = playback.stepIndex;
@@ -3549,7 +3546,6 @@ function startSite(manifest) {
     playback.shownLooseGates.add(gateStorageKey);
     playback.looseBeforeStepIndex = atEnd ? -1 : stepIndex;
     playback.looseAtEnd = !!atEnd;
-    if (isPlaybackCtrlHeld() && tryCtrlSkipAutoPickFirstChoice(null, entries[0])) return true;
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
 
@@ -3773,7 +3769,7 @@ function startSite(manifest) {
       const guid = findActBgmGuidAtOrBefore(act, playback.stepIndex);
       if (guid) void tryPlayStepBgm(guid);
     }
-    // 同步消费本句的推进机会，避免连点和 Ctrl 在跨幕淡出期间重复发起跳转。
+    // 同步消费本句的推进机会，避免连点在跨幕淡出期间重复发起跳转。
     playback.awaitingAdvance = false;
     setAdvancePrompt(false);
     const act = doc.acts[playback.actIndex];
@@ -3783,7 +3779,6 @@ function startSite(manifest) {
       return;
     }
     if (step.choices?.length) {
-      if (tryCtrlSkipAutoPickFirstChoice(step.choices[0])) return;
       if (
         playback.waitingChoice ||
         (playback.choiceOfferToken > 0 && playback.choiceOfferStepIndex === playback.stepIndex)
@@ -3796,139 +3791,10 @@ function startSite(manifest) {
     jumpPlaybackOrNext(step.nextStepId || "");
   }
 
-  /** 网页播放 + 按住 Ctrl：自动选第一项（不播选项点选动画）。 */
-  function tryCtrlSkipAutoPickFirstChoice(stepChoice, looseEntry) {
-    if (!playback || !isPlaybackCtrlHeld() || playback.looseChoicePicking) return false;
-    if (!looseEntry && !stepChoice) return false;
-    playback.looseChoicePicking = true;
-    playback.choiceOfferToken = 0;
-    $("#stageChoices")?.classList.remove("playable");
-    void updateChoices([], null, -1, { instant: true });
-    if (looseEntry) {
-      finishPlaybackLooseChoicePick(looseEntry.choice?.targetStepId || "", looseEntry.looseIndex);
-      return true;
-    }
-    finishPlaybackStepChoicePick(stepChoice);
-    return true;
-  }
-
-  function tryCtrlSkipAutoPickWaitingChoice() {
-    if (!playback?.waitingChoice || !isPlaybackCtrlHeld()) return false;
-    const act = doc.acts?.[playback.actIndex];
-    if (!act) return false;
-    if (playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd) {
-      const entries = playback.looseAtEnd
-        ? looseChoicesAtActEnd(act)
-        : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
-      return entries.length ? tryCtrlSkipAutoPickFirstChoice(null, entries[0]) : false;
-    }
-    const step = act.steps?.[playback.stepIndex];
-    const first = step?.choices?.[0];
-    return first ? tryCtrlSkipAutoPickFirstChoice(first) : false;
-  }
-
-  function ctrlFastSkipIntervalSec() {
-    const vis = dialogVisualCatalog();
-    const v = Number(vis.ctrlFastSkipInterval);
-    if (Number.isFinite(v) && v >= 0.01) return v;
-    return 0.1;
-  }
-
-  function isPlaybackCtrlHeld() {
-    return playbackCtrlModifier;
-  }
-
-  function bindPlaybackCtrlSkipModifierTracking() {
-    if (playbackCtrlSkipModifierBound) return;
-    playbackCtrlSkipModifierBound = true;
-    window.addEventListener(
-      "keydown",
-      (e) => {
-        if (e.key === "Control") playbackCtrlModifier = true;
-      },
-      true
-    );
-    window.addEventListener(
-      "keyup",
-      (e) => {
-        if (e.key === "Control") playbackCtrlModifier = false;
-      },
-      true
-    );
-    window.addEventListener("blur", () => {
-      playbackCtrlModifier = false;
-    });
-  }
-
-  function stopPlaybackCtrlSkipLoop() {
-    if (playbackCtrlSkipRaf != null) {
-      cancelAnimationFrame(playbackCtrlSkipRaf);
-      playbackCtrlSkipRaf = null;
-    }
-    playbackCtrlSkipTimer = 0;
-    playbackCtrlSkipLastTs = 0;
-  }
-
-  function startPlaybackCtrlSkipLoop() {
-    stopPlaybackCtrlSkipLoop();
-    bindPlaybackCtrlSkipModifierTracking();
-    playbackCtrlSkipLastTs = performance.now();
-    const tick = (now) => {
-      if (!playback) {
-        stopPlaybackCtrlSkipLoop();
-        return;
-      }
-      const dt = Math.max(0, (now - playbackCtrlSkipLastTs) / 1000);
-      playbackCtrlSkipLastTs = now;
-      tickPlaybackCtrlFastSkip(dt);
-      playbackCtrlSkipRaf = requestAnimationFrame(tick);
-    };
-    playbackCtrlSkipRaf = requestAnimationFrame(tick);
-  }
-
-  /** 按住 Ctrl：按视觉设置间隔推进（先打完字再下一句；遇选项自动选第一项）。 */
-  function tickPlaybackCtrlFastSkip(dt) {
-    if (!isPlaybackCtrlHeld() || playback.looseChoicePicking ||
-        (!playback.awaitingAdvance && !playback.waitingChoice)) {
-      playbackCtrlSkipTimer = 0;
-      return;
-    }
-
-    const interval = ctrlFastSkipIntervalSec();
-    playbackCtrlSkipTimer += dt;
-    if (playbackCtrlSkipTimer < interval) return;
-    playbackCtrlSkipTimer %= interval;
-
-    if (playback.waitingChoice) {
-      tryCtrlSkipAutoPickWaitingChoice();
-      return;
-    }
-    if (!playback.awaitingAdvance) return;
-
-    if (dialogTyping.isTyping) finishTyping();
-    else advancePlaybackFromCurrent();
-  }
-
-  function tryAutoPickSingleLooseGateOnStageClick() {
-    if (!playback?.waitingChoice || playback.looseChoicePicking) return false;
-    if (!(playback.looseBeforeStepIndex >= 0 || playback.looseAtEnd)) return false;
-    const act = doc.acts?.[playback.actIndex];
-    if (!act) return false;
-    const entries = playback.looseAtEnd
-      ? looseChoicesAtActEnd(act)
-      : looseChoicesBeforeStepIndex(act, playback.looseBeforeStepIndex);
-    if (entries.length !== 1) return false;
-    return tryCtrlSkipAutoPickFirstChoice(null, entries[0]);
-  }
-
   function onPlaybackPointer() {
     retryBlockedBgmIfNeeded();
     if (!playback || playback.looseChoicePicking) return;
-    if (playback.waitingChoice) {
-      tryAutoPickSingleLooseGateOnStageClick();
-      return;
-    }
-    if (isPlaybackCtrlHeld()) return;
+    if (playback.waitingChoice) return;
     if (playback.ignoreAdvanceFrame) {
       playback.ignoreAdvanceFrame = false;
       return;
@@ -3989,7 +3855,6 @@ function startSite(manifest) {
 
 
     $("#stage")?.focus();
-    startPlaybackCtrlSkipLoop();
     // 在开场背景和淡入之前请求首句配乐。门前选项尚未选择时，不抢播锚点的音乐。
     const opening = doc.acts[startAct];
     const first = opening?.steps?.[startStep];
@@ -4028,9 +3893,11 @@ function startSite(manifest) {
     hideEmotionBubble();
     clearTimeout(playbackLiveTimer);
     playbackLiveTimer = null;
-    stopPlaybackCtrlSkipLoop();
+    clearTimeout(playbackLiveTextTimer);
+    playbackLiveTextTimer = null;
+    clearTimeout(playbackLiveChoicesTimer);
+    playbackLiveChoicesTimer = null;
     pendingImages.clear();
-    playbackCtrlModifier = false;
     clearTimeout(choiceAdvanceTimer);
     choiceAdvanceTimer = null;
     stopTyping();
@@ -4092,6 +3959,10 @@ function startSite(manifest) {
       cfg.enabled &&
       (opts.forceEnter === true || !lastChoicesVisible || renderKey !== lastChoicesRenderKey);
 
+    const choiceSettings =
+      catalog?.dialogVisualSettings ||
+      visualSettingsDraft ||
+      defaultVisualSettingsDraft();
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
       const choiceIndex = c.index ?? i;
@@ -4148,6 +4019,7 @@ function startSite(manifest) {
 
       }
     }
+    ChoiceLayout.reflowStageChoiceButtons(host, list, choiceSettings);
 
     while (host.children.length > list.length) {
       const el = host.lastChild;
@@ -4313,11 +4185,10 @@ function startSite(manifest) {
       const bg = visit.replay.map(i => act.steps[i]).findLast(st => st.backgroundGuid) || act;
       const lang = previewLanguage();
       const text = resolveLanguage(step.values, lang) || step.text || "";
-      const choices = choiceLayoutFromVisualSettings(null, step.choices.length, highlight);
-      choices.forEach((c, i) => {
-        const row = step.choices[i];
-        c.text = resolveLanguage(row?.values, lang) || row?.text || "选项 " + (i + 1);
-      });
+      const choiceTexts = step.choices.map((row, i) =>
+        resolveLanguage(row?.values, lang) || row?.text || "选项 " + (i + 1),
+      );
+      const choices = choiceLayoutFromVisualSettings(null, choiceTexts.length, highlight, choiceTexts);
       return {
         backgroundGuid: bg.backgroundGuid, backgroundFileId: bg.backgroundFileId,
         portraits: step.frames[frameKey(act, visit.replay, buildStagePortraitStateMap)] || step.portraits,

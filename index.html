@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="data:,"><title>Story</title>
 <style>
@@ -237,7 +237,7 @@ body:not(.playback-active) .stage-choices .choice-btn:hover {
   transform-origin: center center;
   box-sizing: border-box;
   margin: 0;
-  padding: 0 12px;
+  padding: 8px 12px;
   border: 1px solid #333;
   border-radius: 0;
   color: #fff;
@@ -247,7 +247,9 @@ body:not(.playback-active) .stage-choices .choice-btn:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.15;
   background: rgba(26, 31, 41, 0.95);
 }
@@ -277,10 +279,10 @@ button:hover{background:#ffe7b4}
 #siteLangList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.55em .85em;font-size:clamp(14px,1.4vw,18px);font-weight:500}
 #siteLangList button:hover{background:#283042;border-color:#f8d17c88}
 #siteLangList button.active{border-color:#f8d17c;background:#2a3348;color:#ffe7b4}
+#siteMenuRow{display:flex;flex-direction:row;align-items:center;gap:.55rem;flex-wrap:nowrap}
 #siteMenuBtn{font-size:clamp(13px,1.3vw,18px);color:#f8d17c;background:#12151dea;border:1px solid #f8d17c88;border-radius:2em;padding:.5em 1em;touch-action:manipulation;justify-self:auto;font-weight:600;white-space:nowrap}
 #siteMenuBtn:hover{background:#283042}
-#siteVersion{position:fixed;z-index:44;top:max(10px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));font-size:clamp(10px,1.1vw,13px);color:#f8d17c77;font-variant-numeric:tabular-nums;letter-spacing:.05em;pointer-events:none;user-select:none}
-body.site-multilang #siteVersion{top:max(10px,env(safe-area-inset-top));left:max(56px,calc(env(safe-area-inset-left) + 44px))}
+#siteVersion{font-size:clamp(10px,1.1vw,13px);color:#f8d17c77;font-variant-numeric:tabular-nums;letter-spacing:.05em;pointer-events:none;user-select:none;white-space:nowrap}
 #siteMenu{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:5vw;background:#000c}
 #siteMenuPanel{min-width:min(92vw,28rem);max-width:40rem;max-height:min(80vh,80dvh);overflow:auto;padding:1.25rem 1.5rem;background:#12151df0;border:1px solid #f8d17c55;border-radius:8px}
 #siteMenuTitle{margin:0 0 1rem;font-size:clamp(18px,2.5vw,28px);font-weight:600;letter-spacing:.06em}
@@ -315,13 +317,15 @@ body.site-multilang #siteVersion{top:max(10px,env(safe-area-inset-top));left:max
       </div>
 
 <nav id="siteLeftNav" aria-label="站点">
+<div id="siteMenuRow">
 <button type="button" id="siteMenuBtn"></button>
+<div id="siteVersion" aria-label="版本">v963</div>
+</div>
 <div id="siteLangWrap" hidden>
 <button type="button" id="siteLangBtn" aria-haspopup="true" aria-expanded="false" title="语言">🌐</button>
 <div id="siteLangMenu" hidden><div id="siteLangList"></div></div>
 </div>
 </nav>
-<div id="siteVersion" aria-label="版本">v822</div>
 <div id="siteMenu" hidden><div id="siteMenuPanel"><h2 id="siteMenuTitle"></h2>
 <section id="siteMenuAudio">
 <label><span id="siteMenuBgmLabel"></span><input type="range" id="siteMenuBgm" min="0" max="100" value="70"><output for="siteMenuBgm"></output></label>
