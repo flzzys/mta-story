@@ -176,7 +176,7 @@
 /** 与 StoryDialogVisualSettings.EstimateChoiceButtonHeight / 舞台选项布局一致 */
 const CHOICE_LINE_HEIGHT = 1.15;
 const CHOICE_HORIZONTAL_PADDING = 24;
-const CHOICE_VERTICAL_PADDING = 16;
+const CHOICE_VERTICAL_PADDING = 28;
 const REF_WIDTH = 1920;
 const REF_HEIGHT = 1080;
 
