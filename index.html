@@ -303,6 +303,7 @@ button:hover{background:#ffe7b4}
 #siteMenuStoryList,#siteMenuActList{display:grid;gap:.65rem}
 #siteMenuStoryList button,#siteMenuActList button{width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.75em 1em;font-size:clamp(15px,1.6vw,20px)}
 #siteMenuStoryList button:hover,#siteMenuActList button:hover{background:#283042;border-color:#f8d17c88}
+#siteMenuActSelect{width:100%;max-width:100%;text-align:left;background:#1c2230;color:#f0f4ff;border:1px solid #ffffff22;border-radius:6px;padding:.75em 1em;font-size:clamp(15px,1.6vw,20px);font-family:inherit;touch-action:manipulation}
 #siteMenuActs{margin-top:1.1rem}
 </style></head><body>
 
@@ -328,7 +329,7 @@ button:hover{background:#ffe7b4}
 <nav id="siteLeftNav" aria-label="站点">
 <div id="siteMenuRow">
 <button type="button" id="siteMenuBtn"></button>
-<div id="siteVersion" aria-label="版本">v1484</div>
+<div id="siteVersion" aria-label="版本">v1514</div>
 </div>
 <div id="siteLangWrap" hidden>
 <button type="button" id="siteLangBtn" aria-haspopup="true" aria-expanded="false" title="语言">🌐</button>
@@ -341,7 +342,7 @@ button:hover{background:#ffe7b4}
 <label><span id="siteMenuSfxLabel"></span><input type="range" id="siteMenuSfx" min="0" max="100" value="100"><output for="siteMenuSfx"></output></label>
 </section>
 <section id="siteMenuStories"><h3 id="siteMenuStoriesTitle"></h3><div id="siteMenuStoryList"></div></section>
-<section id="siteMenuActs"><h3 id="siteMenuActsTitle"></h3><div id="siteMenuActList"></div></section>
+<section id="siteMenuActs"><h3 id="siteMenuActsTitle"></h3><select id="siteMenuActSelect" hidden aria-labelledby="siteMenuActsTitle"></select><div id="siteMenuActList"></div></section>
 </div></div>
 <div id="cover" hidden><h1 id="title"></h1><button id="begin"></button></div>
 <script src="story.js"></script><script src="player.js"></script></body></html>

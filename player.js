@@ -4425,6 +4425,9 @@ function startSite(manifest) {
     function playableSiteActs() {
       return (doc?.acts || []).map((act, i) => ({ act, i })).filter(({ act }) => act?.steps?.length);
     }
+    const phone = navigator.userAgentData?.mobile || /Mobi|iPhone|iPod/i.test(navigator.userAgent)
+      || (navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches
+        && Math.min(screen.width, screen.height) <= 600);
     function updateActActionButtons() {
       if (!playback && openMenuAfterPlaybackEnd) {
         openMenuAfterPlaybackEnd = false;
@@ -4454,6 +4457,7 @@ function startSite(manifest) {
     const siteMenuBtn = $("#siteMenuBtn"), siteMenu = $("#siteMenu"), siteMenuStoryList = $("#siteMenuStoryList");
     const siteMenuStories = $("#siteMenuStories");
     const siteMenuActs = $("#siteMenuActs"), siteMenuActList = $("#siteMenuActList");
+    const siteMenuActSelect = $("#siteMenuActSelect");
     const siteMenuBgm = $("#siteMenuBgm"), siteMenuSfx = $("#siteMenuSfx");
     const menuBtnLabels = {
       English: "Menu (Esc)", Japanese: "メニュー (Esc)",
@@ -4603,19 +4607,44 @@ function startSite(manifest) {
       return resolveLanguage(act?.titleValues, siteLang) || act?.title || `第${index + 1}幕`;
     }
     function renderSiteMenuActs() {
-      if (!siteMenuActList) return;
-      siteMenuActList.replaceChildren();
       const entries = playableSiteActs();
       const currentAct = playback?.actIndex ?? -1;
-      entries.forEach(({ act, i }) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        const mark = i === currentAct ? (currentActLabels[siteLang] || "（当前）") : "";
-        btn.textContent = (i + 1) + ". " + siteActLabel(act, i) + mark;
-        btn.onclick = e => { e.stopPropagation(); void activateSiteAct(i); };
-        siteMenuActList.appendChild(btn);
-      });
+      const mark = i => i === currentAct ? (currentActLabels[siteLang] || "（当前）") : "";
+      const useActSelect = phone;
+      if (siteMenuActList) {
+        siteMenuActList.replaceChildren();
+        siteMenuActList.hidden = useActSelect;
+        if (!useActSelect) {
+          entries.forEach(({ act, i }) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = (i + 1) + ". " + siteActLabel(act, i) + mark(i);
+            btn.onclick = e => { e.stopPropagation(); void activateSiteAct(i); };
+            siteMenuActList.appendChild(btn);
+          });
+        }
+      }
+      if (siteMenuActSelect) {
+        siteMenuActSelect.replaceChildren();
+        siteMenuActSelect.hidden = !useActSelect;
+        if (useActSelect) {
+          for (const { act, i } of entries) {
+            const opt = document.createElement("option");
+            opt.value = String(i);
+            opt.textContent = (i + 1) + ". " + siteActLabel(act, i) + mark(i);
+            if (i === currentAct) opt.selected = true;
+            siteMenuActSelect.appendChild(opt);
+          }
+        }
+      }
       if (siteMenuActs) siteMenuActs.hidden = entries.length <= 1;
+    }
+    if (siteMenuActSelect) {
+      siteMenuActSelect.addEventListener("change", () => {
+        const actIndex = Number(siteMenuActSelect.value);
+        if (!Number.isFinite(actIndex)) return;
+        void activateSiteAct(actIndex);
+      });
     }
     async function siteBeginActPlayback(actIndex) {
       const picked = playableSiteActs().find(entry => entry.i === actIndex);
@@ -4671,9 +4700,6 @@ function startSite(manifest) {
     }
     bindStageInteraction();
     // 竖屏手机先在可视区内横放整个舞台。浏览器真正切到横屏后自动取消旋转。
-    const phone = navigator.userAgentData?.mobile || /Mobi|iPhone|iPod/i.test(navigator.userAgent)
-      || (navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches
-        && Math.min(screen.width, screen.height) <= 600);
     const portrait = () => phone && window.innerWidth < window.innerHeight;
     function layoutSite() {
       document.body.classList.toggle("phone-portrait", portrait());
